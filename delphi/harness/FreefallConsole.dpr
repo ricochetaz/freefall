@@ -1,8 +1,9 @@
 ﻿program FreefallConsole;
 
-{ Stage-0 CLI harness. No sockets, no windows: everything runs against the
-  in-memory transport pair (FFMakeMemPair) and the fake backends, so the whole
-  protocol stack can be exercised by hand before the WebSocket backend exists.
+{ CLI harness. The stage-0 core runs against the in-memory transport pair
+  (FFMakeMemPair) and the fake backends, so the whole protocol stack can be
+  exercised by hand. Stage 1 adds conn/livedemo: the same envelope code over a
+  raw-socket WebSocket to the fake brain (loopback only).
 
   Usage:
     FreefallConsole                 interactive REPL
@@ -11,10 +12,13 @@
   Commands:
     help                            this text
     demo                            scripted stage-0 round trip, prints frames
-    send <event> [k=v ...]          build+validate an envelope, send on endpoint A
+    conn <ws-url>                   connect to a real brain (loopback ws:// only)
+    livedemo [ws-url]               dry-run task against a connected brain
+    close                           drop the live connection
+    send <event> [k=v ...]          build+validate an envelope, send (live when connected)
     recv [--from a|b] [--timeout ms] wait for one frame and print it
-    frame <seq>                     fake capture -> fixture JPEG -> binary frame on A
-    meta <seq>                      send media.frame.meta for <seq> on endpoint A
+    frame <seq>                     fake capture -> fixture JPEG (live when connected)
+    meta <seq>                      send media.frame.meta (live when connected)
     inspect                         dump the fake backend state
     exit                            quit (REPL only)
 
@@ -27,12 +31,14 @@
 uses
   System.SysUtils,
   System.Classes,
+  System.Diagnostics,
   System.Json,
   Freefall.Protocol.Types,
   Freefall.Protocol.Json,
   Freefall.Protocol.Envelope,
   Freefall.Protocol.Media,
   Freefall.Transport,
+  Freefall.Transport.Socket,
   Freefall.Plan,
   Freefall.Privacy,
   Freefall.Backend,
@@ -40,8 +46,10 @@ uses
 
 var
   FA, FB: IFFTransport;
+  FLive: IFFTransport;
   FBackends: TFFFakeBackends;
   FIdCounter: Integer;
+  FFrameSeq: Cardinal;
   FSessionId: string;
 
 procedure Show(const S: string);
@@ -99,6 +107,15 @@ begin
       Result := Result + ',';
     Result := Result + Names[I];
   end;
+end;
+
+{ Target for send/frame/meta: the live WebSocket once one is connected,
+  otherwise endpoint A of the in-memory pair. Endpoint B stays the fake brain. }
+function LivePeer: IFFTransport;
+begin
+  if FLive <> nil then
+    Exit(FLive);
+  Result := FA;
 end;
 
 { ------- envelope helpers ------- }
@@ -196,10 +213,13 @@ procedure CmdHelp;
 begin
   Show('commands:');
   Show('  demo                            scripted stage-0 round trip');
-  Show('  send <event> [k=v ...]          build+validate, send on endpoint A');
+  Show('  conn <ws-url>                   connect to a live brain (loopback ws:// only)');
+  Show('  livedemo [ws-url]               dry-run task against a live brain');
+  Show('  close                           drop the live connection');
+  Show('  send <event> [k=v ...]          build+validate, send (live when connected)');
   Show('  recv [--from a|b] [--timeout ms]');
-  Show('  frame <seq>                     fake capture -> binary frame on A');
-  Show('  meta <seq>                      media.frame.meta on A');
+  Show('  frame <seq>                     fake capture -> binary frame (live when connected)');
+  Show('  meta <seq>                      media.frame.meta (live when connected)');
   Show('  inspect                         fake backend state dump');
   Show('  exit                            quit');
 end;
@@ -247,7 +267,7 @@ begin
       Val := Copy(Args[I], Eq + 1, MaxInt);
       FFWriteString(Env.Data, Key, Val);
     end;
-    SendEnvelope(Env, FA, 'A->channel');
+    SendEnvelope(Env, LivePeer, 'out');
   finally
     Env.Free;
   end;
@@ -260,8 +280,8 @@ var
   Timeout: Cardinal;
   I: Integer;
 begin
-  Peer := FA;
-  Lab := 'A';
+  Peer := LivePeer;
+  Lab := 'out';
   Timeout := 1000;
   I := 0;
   while I < Length(Args) do
@@ -312,7 +332,7 @@ begin
   H.Seq := Seq;
   Bytes := FFFrame(1, H, Frame.Jpeg);
   Err := '';
-  if not FA.SendBinary(Bytes, Err) then
+  if not LivePeer.SendBinary(Bytes, Err) then
   begin
     Show('send failed: ' + Err);
     Exit;
@@ -349,7 +369,7 @@ begin
   Env := MakeClientEnvelope('media.frame.meta');
   try
     FFWriteFrameMeta(Env.Data, Meta);
-    SendEnvelope(Env, FA, 'A->channel');
+    SendEnvelope(Env, LivePeer, 'out');
   finally
     Env.Free;
   end;
@@ -388,14 +408,11 @@ end;
 
 { ------- the scripted demo ------- }
 
-procedure DemoClientCreate;
+procedure AddDemoDisplay(Disps: TJSONArray);
 var
   Disp: TJSONObject;
   Orig: TJSONArray;
-  Disps: TJSONArray;
-  Env: TFFEnvelope;
 begin
-  Show('-- session.create (client -> brain)');
   Disp := TJSONObject.Create;
   Disp.AddPair(TJSONPair.Create('id', FFNumber(Int64(1))));
   Disp.AddPair(TJSONPair.Create('width_pt', FFNumber(Int64(1280))));
@@ -405,16 +422,28 @@ begin
   Orig.AddElement(FFNumber(Int64(0)));
   Orig.AddElement(FFNumber(Int64(0)));
   Disp.AddPair(TJSONPair.Create('origin', Orig));
-  Disps := TJSONArray.Create;
   Disps.AddElement(Disp);
+end;
 
-  Env := MakeClientEnvelope('session.create');
+procedure DemoClientCreate(APeer: IFFTransport);
+var
+  Disps: TJSONArray;
+  Env: TFFEnvelope;
+begin
+  Show('-- session.create (client -> brain)');
+  Disps := TJSONArray.Create;
   try
-    FFWriteSessionCreate(Env.Data, [fmDryRun], fmDryRun, 'screen', Disps,
-      ['ax.query'], 'dry-run', 'windows', 'freefall-console');
-    SendEnvelope(Env, FA, 'A->channel');
+    AddDemoDisplay(Disps);
+    Env := MakeClientEnvelope('session.create');
+    try
+      FFWriteSessionCreate(Env.Data, [fmDryRun], fmDryRun, 'screen', Disps,
+        ['ax.query'], 'dry-run', 'windows', 'freefall-console');
+      SendEnvelope(Env, APeer, 'A->channel');
+    finally
+      Env.Free;
+    end;
   finally
-    Env.Free;
+    Disps.Free;
   end;
 end;
 
@@ -633,7 +662,7 @@ begin
     Show('URL guard refuses wss:// (' + Err + ')');
   Show('');
 
-  DemoClientCreate;
+  DemoClientCreate(FA);
   RecvOne(FB, 100, 'B');
   DemoBrainSessionCreated;
   Show('');
@@ -651,6 +680,357 @@ begin
   Show('demo done');
 end;
 
+{ ------- stage 1: live brain over raw-socket WebSocket ------- }
+
+const
+  FF_LIVE_SETTLE_MS = 10000;        { wait for session.created after create }
+  FF_LIVE_DEMO_BUDGET_MS = 120000;  { give the scripted dry-run this long }
+
+function ConnectLive(const AUrl: string): Boolean;
+var
+  T: TFFSocketTransport;
+  Err: string;
+begin
+  Result := False;
+  if FLive <> nil then
+  begin
+    Show('already connected; run "close" first');
+    Exit;
+  end;
+  T := TFFSocketTransport.Create;
+  if T.Connect(AUrl, Err) then
+  begin
+    FLive := T;
+    Show('connected to ' + AUrl);
+    Result := True;
+  end
+  else
+    Show('connect failed: ' + Err);
+end;
+
+procedure CmdConnect(const Args: TArray<string>);
+var
+  Url: string;
+begin
+  Url := FF_DEFAULT_BRAIN_URL;
+  if Length(Args) > 0 then
+    Url := Args[0];
+  ConnectLive(Url);
+end;
+
+procedure CmdClose;
+begin
+  if FLive = nil then
+  begin
+    Show('not connected');
+    Exit;
+  end;
+  FLive.Close;
+  FLive := nil;
+  Show('closed');
+end;
+
+procedure SendSyntheticFrame(Seq: Cardinal);
+var
+  Plan: TFFCapturePlan;
+  Frame: TFFFrame;
+  H: TFFMediaHeader;
+  Bytes: TBytes;
+  Err: string;
+begin
+  Plan := Default(TFFCapturePlan);
+  if not FBackends.Capture.Grab(1, Plan, Frame, Err) then
+  begin
+    Show('capture failed: ' + Err);
+    Exit;
+  end;
+  H.Kind := 1;
+  H.Ts := NextTs;
+  H.Seq := Seq;
+  Bytes := FFFrame(1, H, Frame.Jpeg);
+  Err := '';
+  if not FLive.SendBinary(Bytes, Err) then
+    Show('frame send failed: ' + Err)
+  else
+    Show('sent synthetic frame seq=' + IntToStr(Seq) + ' (jpeg ' +
+      IntToStr(Length(Frame.Jpeg)) + ' bytes)');
+end;
+
+procedure SendFrameMeta(Seq: Cardinal);
+var
+  Meta: TFFFrameMeta;
+  Env: TFFEnvelope;
+begin
+  Meta := Default(TFFFrameMeta);
+  Meta.Seq := Seq;
+  Meta.Width := FFFixtureFrameWidth;
+  Meta.HasWidth := True;
+  Meta.Height := FFFixtureFrameHeight;
+  Meta.HasHeight := True;
+  Meta.Display := 1;
+  Meta.HasDisplay := True;
+  Meta.Scale := 1;
+  Meta.HasScale := True;
+  Env := MakeClientEnvelope('media.frame.meta');
+  try
+    FFWriteFrameMeta(Env.Data, Meta);
+    SendEnvelope(Env, FLive, 'livedemo->brain');
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure SendCommandResults(const Events: TFFCommandsEvent);
+var
+  Results: TArray<TFFCommandResult>;
+  Env: TFFEnvelope;
+  I: Integer;
+begin
+  SetLength(Results, Length(Events.Cmds));
+  for I := 0 to High(Events.Cmds) do
+  begin
+    Results[I].CmdId := Events.Cmds[I].CmdId;
+    Results[I].Ok := True;
+    Results[I].At := NextTs;
+    Results[I].HasVia := True;
+    Results[I].Via := 'dry-run';
+    SetLength(Results[I].Planned, 1);
+    Results[I].Planned[0] := Events.Cmds[I].Line;
+  end;
+  Env := MakeClientEnvelope('computer.command.results');
+  try
+    FFWriteCommandResults(Env.Data, Results);
+    SendEnvelope(Env, FLive, 'livedemo->brain');
+  finally
+    Env.Free;
+  end;
+end;
+
+function TaskStateName(S: TFFTaskState): string;
+begin
+  case S of
+    tsActive: Result := 'active';
+    tsQueued: Result := 'queued';
+    tsDone: Result := 'done';
+    tsStopped: Result := 'stopped';
+  end;
+end;
+
+function TryParseBrain(const Json: string; out Env: TFFEnvelope): Boolean;
+begin
+  Env := nil;
+  try
+    Env := TFFEnvelope.Parse(Json);
+    Result := True;
+  except
+    on E: EFFEnvelope do
+    begin
+      Show('  <- unparseable frame: ' + Json);
+      Result := False;
+    end;
+  end;
+end;
+
+{ Dispatch one brain text frame; True when the task reached a final state. }
+function HandleBrainText(const Txt: string): Boolean;
+var
+  Env: TFFEnvelope;
+  Cmds: TFFCommandsEvent;
+  Task: TFFTaskUpdated;
+  Req: TFFConfirmRequest;
+  E: TFFError;
+  SayV: TFFSay;
+  Env2: TFFEnvelope;
+  I: Integer;
+begin
+  Result := False;
+  if not TryParseBrain(Txt, Env) then
+    Exit;
+  try
+    Show('  <- brain: ' + Env.EventType);
+    if Env.EventType = 'computer.commands' then
+    begin
+      if FFReadCommands(Env.Data, Cmds) then
+      begin
+        for I := 0 to High(Cmds.Cmds) do
+          Show('     cmd ' + Cmds.Cmds[I].CmdId + ': ' + Cmds.Cmds[I].Line);
+        SendCommandResults(Cmds);
+      end
+      else
+        Show('     (commands payload failed schema)');
+    end
+    else if Env.EventType = 'confirm.request' then
+    begin
+      if FFReadConfirmRequest(Env.Data, Req) then
+      begin
+        Show('     confirm: ' + Req.Summary + ' -> approving');
+        Env2 := MakeClientEnvelope('confirm.reply');
+        try
+          FFWriteConfirmReply(Env2.Data, Req.ConfirmId, True);
+          SendEnvelope(Env2, FLive, 'livedemo->brain');
+        finally
+          Env2.Free;
+        end;
+      end;
+    end
+    else if Env.EventType = 'task.updated' then
+    begin
+      if FFReadTaskUpdated(Env.Data, Task) then
+      begin
+        Show('     task ' + Task.TaskId + ': ' + TaskStateName(Task.State));
+        if Task.Title <> '' then
+          Show('     title: ' + Task.Title);
+        Result := Task.State in [tsDone, tsStopped];
+      end
+      else
+        Show('     (task.updated payload failed schema)');
+    end
+    else if Env.EventType = 'error' then
+    begin
+      if FFReadError(Env.Data, E) then
+        Show('     error ' + E.Code + ': ' + E.Message)
+      else
+        Show('     (error payload failed schema)');
+    end
+    else if Env.EventType = 'say' then
+    begin
+      if FFReadSay(Env.Data, SayV) then
+        Show('     say: ' + SayV.Text)
+      else
+        Show('     (say payload failed schema)');
+    end
+    else
+      Show('     ' + Txt);
+  finally
+    Env.Free;
+  end;
+end;
+
+function WaitType(const AType: string; ATimeoutMs: Cardinal): Boolean;
+var
+  Msg: TFFIncoming;
+  Env: TFFEnvelope;
+  Err: string;
+  Res: TFFRecvResult;
+  Sw: TStopwatch;
+begin
+  Result := False;
+  Sw := TStopwatch.StartNew;
+  while Sw.ElapsedMilliseconds < ATimeoutMs do
+  begin
+    Res := FLive.Recv(500, Msg, Err);
+    case Res of
+      rrTimeout:
+        ;
+      rrError:
+        begin
+          Show('recv error: ' + Err);
+          Exit;
+        end;
+    else
+      if Msg.Kind = ikClosed then
+      begin
+        Show('brain closed the connection');
+        Exit;
+      end
+      else if Msg.Kind = ikText then
+      begin
+        if TryParseBrain(Msg.Text, Env) then
+          try
+            if Env.EventType = AType then
+            begin
+              Show('  <- brain: ' + AType);
+              Result := True;
+              Break;
+            end;
+            Show('  <- brain: ' + Env.EventType);
+          finally
+            Env.Free;
+          end;
+      end;
+    end;
+  end;
+end;
+
+procedure CmdLiveDemo(const Args: TArray<string>);
+var
+  Msg: TFFIncoming;
+  Env: TFFEnvelope;
+  Err: string;
+  Res: TFFRecvResult;
+  Sw: TStopwatch;
+  Done: Boolean;
+begin
+  Show('== FreefallConsole livedemo (live brain, dry-run task) ==');
+  if FLive = nil then
+  begin
+    if Length(Args) > 0 then
+      ConnectLive(Args[0])
+    else
+    begin
+      Show('usage: livedemo [ws-url]  (or run "conn <ws-url>" first)');
+      Exit;
+    end;
+    if FLive = nil then
+      Exit;
+  end;
+
+  DemoClientCreate(FLive);
+  Show('waiting for session.created ...');
+  if not WaitType('session.created', FF_LIVE_SETTLE_MS) then
+  begin
+    Show('no session.created within ' + IntToStr(FF_LIVE_SETTLE_MS) + ' ms');
+    Exit;
+  end;
+
+  Inc(FFrameSeq);
+  SendSyntheticFrame(FFrameSeq);
+  SendFrameMeta(FFrameSeq);
+
+  Env := MakeClientEnvelope('input.text.append');
+  try
+    FFWriteInputText(Env.Data, 'show me a dry run', False, False);
+    SendEnvelope(Env, FLive, 'livedemo->brain');
+  finally
+    Env.Free;
+  end;
+
+  Show('-- drain: scripted dry-run (budget ' +
+    IntToStr(FF_LIVE_DEMO_BUDGET_MS div 1000) + ' s) --');
+  Sw := TStopwatch.StartNew;
+  Done := False;
+  while not Done and (Sw.ElapsedMilliseconds < FF_LIVE_DEMO_BUDGET_MS) do
+  begin
+    Res := FLive.Recv(500, Msg, Err);
+    case Res of
+      rrTimeout:
+        ;
+      rrError:
+        begin
+          Show('recv error: ' + Err);
+          Break;
+        end;
+    else
+      case Msg.Kind of
+        ikClosed:
+          begin
+            Show('brain closed the connection');
+            Break;
+          end;
+        ikBinary:
+          PrintIncoming(Msg, 'brain');
+      else
+        Done := HandleBrainText(Msg.Text);
+      end;
+    end;
+  end;
+
+  if Done then
+    Show('live demo complete: task reached its end state')
+  else
+    Show('live demo unfinished (budget expired, error or closed)');
+end;
+
 { ------- dispatch ------- }
 
 function RunCommand(const Cmd: string; const Args: TArray<string>): Boolean;
@@ -663,6 +1043,12 @@ begin
     CmdHelp
   else if Low = 'demo' then
     CmdDemo
+  else if Low = 'conn' then
+    CmdConnect(Args)
+  else if Low = 'livedemo' then
+    CmdLiveDemo(Args)
+  else if Low = 'close' then
+    CmdClose
   else if Low = 'send' then
     CmdSend(Args)
   else if Low = 'recv' then
@@ -738,6 +1124,7 @@ end;
 
 begin
   FIdCounter := 0;
+  FFrameSeq := 0;
   FSessionId := 'harness-session';
   FFMakeMemPair(FA, FB);
   FBackends := FFMakeFakeBackends(False, Default(TFFTargetBinding));
