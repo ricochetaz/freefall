@@ -1,0 +1,16 @@
+# Line endings for the Freefall Delphi tree.
+#
+# Convention (enforced in the working tree by tools/fix-encoding.ps1):
+#   .pas .dpr .sql .md  -> UTF-8 with BOM, CRLF
+#   .cmd .ps1 .psm1 .inc -> ASCII, no BOM, CRLF
+# Git pins CRLF for the working tree here; the BOM rules live in the
+# normalizer script because git cannot express them.
+
+*.pas  text eol=crlf
+*.dpr  text eol=crlf
+*.sql  text eol=crlf
+*.md   text eol=crlf
+*.inc  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+*.psm1 text eol=crlf
