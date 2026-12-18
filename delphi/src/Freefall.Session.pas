@@ -1,16 +1,26 @@
 ﻿unit Freefall.Session;
 
 { Session-side decisions that never touch the OS: the mode gate, the refusal
-  hint for a failed background post, and the `open` gating. Exact ports of
-  clients/core/src/safety.rs::check_mode and the refusal / open helpers in
-  clients/core/src/session.rs. The command queue pump and element-table work
-  build on these and live in the backend-driven session; this unit is the
-  headless, deterministic core they call, so it is testable without Win32. }
+  hint for a failed background post, the `open` gating, and the element-path
+  decisions (re-read identity, element_disabled, the background-focus refusal,
+  the dry-run verbs and the line-to-action mapping). Exact ports of
+  clients/core/src/safety.rs::check_mode, session::run_element and the refusal
+  / open helpers in clients/core/src/session.rs. The command queue pump and
+  the wiring of the element table build on these and live in the
+  backend-driven session; this unit is the headless, deterministic core they
+  call, so it is testable without Win32. }
 
 interface
 
 uses
-  System.SysUtils, Freefall.Protocol.Types, Freefall.Plan;
+  System.SysUtils, Freefall.Protocol.Types, Freefall.Plan, Freefall.Lines;
+
+type
+  { What an element line acts with: press, focus or insert of text. A
+    session-local stand-in for Rust's AxAction::Press / Focus / Insert, so the
+    decision core stays independent of the backend's action type
+    (TFFAxActionKind in Freefall.Backend mirrors it when the action runs). }
+  TFFElementAction = (eaPress, eaFocus, eaInsert);
 
 const
   { Exact strings the brain and tests expect. }
@@ -23,6 +33,12 @@ const
   FFNoFrameMapping = 'no_frame_mapping';
   FFStaleTarget = 'stale_target';
   FFErrElementDisabled = 'element_disabled';
+  FFErrElementNoTable = 'bad_command: element line without a table';
+  FFErrElementIdDiffers =
+    'bad_command: element id differs from the table reference';
+  FFErrBackgroundFocus =
+    'background_focus: focusing would steal the foreground in Background ' +
+    'mode; use coordinates or Drive mode';
 
   FFPointerRefusalHint =
     'Background pointer input refused. Check that the requested point is ' +
@@ -59,6 +75,36 @@ function FFRefusalHint(const AEvents: TFFPlannedEventList): string;
 function FFCheckOpen(APrivate: Boolean; const ATargetName: string;
   const AName: string; ASessionMode: TFFMode; out ADryRunPlanned: Boolean;
   out AErr: string): Boolean;
+
+{ What element line acts on: its #N id, the text an insert line carries
+  (empty for press/focus) and the action. False when the line is not an
+  element line. AN is meaningful only when True. Mirrors the Line::
+  PressElement / FocusElement / TypeElement match in session::run_element. }
+function FFLineElementAction(const ALine: TFFLine; out AN: Cardinal;
+  out AText: string; out AAction: TFFElementAction): Boolean;
+
+{ Is the element reported disabled? The wire flag appears only when the
+  element is disabled (enabled: Some(false) in Rust), so disabled means the
+  flag is present with the value false; absent or true is usable. Mirrors the
+  `current.enabled == Some(false)` check in run_element. }
+function FFElementDisabled(const AElement: TFFAxElement): Boolean;
+
+{ Does Background mode refuse this action because it would steal the
+  foreground (#747)? Focus always does; Press does on field / combobox /
+  document, because pressing a text field focuses it; Insert never does.
+  Mirrors the Mode::Background check in run_element. }
+function FFBackgroundFocusRefusal(AMode: TFFMode; AAction: TFFElementAction;
+  const ARole: string): Boolean;
+
+{ After the re-read, is it the same element? Role equal, the four name fields
+  equal as options (same presence, same value when present), and every
+  geometry coordinate within one pixel. Mirrors the re-read comparison in
+  run_element. }
+function FFElementSame(const AOld, ANew: TFFAxElement): Boolean;
+
+{ The verb the dry-run result names for the action. Mirrors the dry-run match
+  in run_element: Press -> press, Focus -> focus, Insert -> insert. }
+function FFElementActionVerb(AAction: TFFElementAction): string;
 
 implementation
 
@@ -182,6 +228,86 @@ begin
   end;
   AErr := FFErrCannotOpenApp;
   Exit(False);
+end;
+
+function FFLineElementAction(const ALine: TFFLine; out AN: Cardinal;
+  out AText: string; out AAction: TFFElementAction): Boolean;
+begin
+  AText := '';
+  case ALine.Kind of
+    lkPressElement:
+      AAction := eaPress;
+    lkFocusElement:
+      AAction := eaFocus;
+    lkTypeElement:
+    begin
+      AAction := eaInsert;
+      AText := ALine.Text;
+    end;
+  else
+    Exit(False);
+  end;
+  AN := Cardinal(ALine.ElementId);
+  Result := True;
+end;
+
+function FFElementDisabled(const AElement: TFFAxElement): Boolean;
+begin
+  Result := AElement.HasEnabled and (not AElement.Enabled);
+end;
+
+function FFBackgroundFocusRefusal(AMode: TFFMode; AAction: TFFElementAction;
+  const ARole: string): Boolean;
+begin
+  if AMode <> fmBackground then
+    Exit(False);
+  if AAction = eaFocus then
+    Exit(True);
+  Result := (AAction = eaPress) and ((ARole = 'field') or (ARole = 'combobox')
+    or (ARole = 'document'));
+end;
+
+function FFOptionSame(const AHasOld, AHasNew: Boolean;
+  const AOld, ANew: string): Boolean;
+begin
+  Result := (AHasOld = AHasNew) and ((not AHasOld) or (AOld = ANew));
+end;
+
+function FFElementSame(const AOld, ANew: TFFAxElement): Boolean;
+begin
+  if AOld.Role <> ANew.Role then
+    Exit(False);
+  if not FFOptionSame(AOld.HasTitle, ANew.HasTitle, AOld.Title, ANew.Title) then
+    Exit(False);
+  if not FFOptionSame(AOld.HasLabel, ANew.HasLabel,
+    AOld.LabelName, ANew.LabelName) then
+    Exit(False);
+  if not FFOptionSame(AOld.HasPlaceholder, ANew.HasPlaceholder,
+    AOld.Placeholder, ANew.Placeholder) then
+    Exit(False);
+  if not FFOptionSame(AOld.HasId, ANew.HasId, AOld.Id, ANew.Id) then
+    Exit(False);
+  if Abs(AOld.X - ANew.X) > 1 then
+    Exit(False);
+  if Abs(AOld.Y - ANew.Y) > 1 then
+    Exit(False);
+  if Abs(AOld.W - ANew.W) > 1 then
+    Exit(False);
+  if Abs(AOld.H - ANew.H) > 1 then
+    Exit(False);
+  Result := True;
+end;
+
+function FFElementActionVerb(AAction: TFFElementAction): string;
+begin
+  case AAction of
+    eaPress:
+      Result := 'press';
+    eaFocus:
+      Result := 'focus';
+  else
+    Result := 'insert';
+  end;
 end;
 
 end.

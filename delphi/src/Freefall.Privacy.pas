@@ -190,6 +190,9 @@ begin
   for I := 0 to Limit - 1 do
   begin
     Row := Default(TFFAxElement);
+    { Enabled carries the real state: true unless the node is disabled below.
+      The wire field (HasEnabled) still appears only for disabled rows. }
+    Row.Enabled := True;
     Row.HasN := True;
     Row.N := Cardinal(I + 1);
     Row.Role := Found[I].Node.Role;

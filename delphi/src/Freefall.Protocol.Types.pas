@@ -55,7 +55,8 @@ type
     Optional wire fields carry a Has flag; x/y/w/h are frame pixels. "label"
     is a reserved word so it is LabelName. Enabled is present only when the
     element is disabled (enabled: Some(false) in Rust), else the field is
-    absent. }
+    absent. The Enabled value itself is the real state: false only on a
+    disabled element, true otherwise. }
   TFFAxElement = record
     HasN: Boolean;
     N: Cardinal;
