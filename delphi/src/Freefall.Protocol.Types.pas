@@ -52,9 +52,10 @@ type
   end;
 
   { One row of the accessibility element table (protocol $defs/AxElement).
-    Optional wire fields carry a Has flag; x/y/w/h are frame pixels. The
-    remaining optional fields (placeholder/value/enabled) land with the
-    element-table work; "label" is a reserved word so it is LabelName. }
+    Optional wire fields carry a Has flag; x/y/w/h are frame pixels. "label"
+    is a reserved word so it is LabelName. Enabled is present only when the
+    element is disabled (enabled: Some(false) in Rust), else the field is
+    absent. }
   TFFAxElement = record
     HasN: Boolean;
     N: Cardinal;
@@ -63,8 +64,14 @@ type
     Title: string;
     HasLabel: Boolean;
     LabelName: string;
+    HasPlaceholder: Boolean;
+    Placeholder: string;
     HasId: Boolean;
     Id: string;
+    HasValue: Boolean;
+    Value: string;
+    HasEnabled: Boolean;
+    Enabled: Boolean;
     X: Int64;
     Y: Int64;
     W: Int64;

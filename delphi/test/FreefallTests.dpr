@@ -14,6 +14,7 @@ uses
   Test.Lines,
   Test.Plan,
   Test.Session,
+  Test.Privacy,
   Test.Schema,
   Test.Envelope,
   Test.Transport,
@@ -35,6 +36,7 @@ begin
     TDUnitX.RegisterTestFixture(TLinesTests);
     TDUnitX.RegisterTestFixture(TPlanTests);
     TDUnitX.RegisterTestFixture(TSessionTests);
+    TDUnitX.RegisterTestFixture(TPrivacyTests);
     TDUnitX.RegisterTestFixture(TSchemaTests);
     TDUnitX.RegisterTestFixture(TEnvelopeTests);
     TDUnitX.RegisterTestFixture(TTransportTests);
