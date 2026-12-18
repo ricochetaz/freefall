@@ -103,6 +103,17 @@ type
     Via: string;
     HasVia: Boolean;
     Planned: TArray<string>;
+    { observed.element read-back of an element action: role always, title
+      and label as nulls when absent (Rust's json! read_back). }
+    HasElementReadBack: Boolean;
+    Role: string;
+    Title: string;
+    HasTitle: Boolean;
+    LabelName: string;
+    HasLabel: Boolean;
+    { observed.released of a release-all result (always present then). }
+    HasReleased: Boolean;
+    Released: TArray<string>;
   end;
 
   TFFFrameMeta = record
@@ -440,6 +451,7 @@ var
   Arr: TJSONArray;
   Item: TJSONObject;
   Obs: TJSONObject;
+  El: TJSONObject;
   I: Integer;
 begin
   Arr := TJSONArray.Create;
@@ -451,13 +463,30 @@ begin
     Item.AddPair(TJSONPair.Create('at', FFNumber(Results[I].At)));
     if Results[I].HasError then
       Item.AddPair('error', Results[I].Error);
-    if Results[I].HasVia or (Length(Results[I].Planned) > 0) then
+    if Results[I].HasVia or (Length(Results[I].Planned) > 0) or
+      Results[I].HasElementReadBack or Results[I].HasReleased then
     begin
       Obs := TJSONObject.Create;
       if Results[I].HasVia then
         Obs.AddPair('via', Results[I].Via);
       if Length(Results[I].Planned) > 0 then
         FFWriteArray(Obs, 'planned', FFStringArray(Results[I].Planned));
+      if Results[I].HasElementReadBack then
+      begin
+        El := TJSONObject.Create;
+        El.AddPair('role', Results[I].Role);
+        if Results[I].HasTitle then
+          El.AddPair('title', Results[I].Title)
+        else
+          El.AddPair('title', TJSONNull.Create);
+        if Results[I].HasLabel then
+          El.AddPair('label', Results[I].LabelName)
+        else
+          El.AddPair('label', TJSONNull.Create);
+        Obs.AddPair('element', El);
+      end;
+      if Results[I].HasReleased then
+        FFWriteArray(Obs, 'released', FFStringArray(Results[I].Released));
       Item.AddPair('observed', Obs);
     end;
     Arr.AddElement(Item);
@@ -640,6 +669,8 @@ var
   Item: TJSONObject;
   Obs: TJSONObject;
   Plan: TJSONArray;
+  El: TJSONObject;
+  Rel: TJSONArray;
   Err: string;
   R: TFFCommandResult;
   I: Integer;
@@ -668,6 +699,23 @@ begin
         for J := 0 to Plan.Count - 1 do
           if Plan.Items[J] is TJSONString then
             R.Planned[J] := (Plan.Items[J] as TJSONString).Value;
+      end;
+      if FFReadObject(Obs, 'element', El) then
+      begin
+        { Rust writes title/label as null when absent; FFReadString is False
+          on null, so the Has flags round-trip. }
+        R.HasElementReadBack := True;
+        FFReadString(El, 'role', R.Role);
+        R.HasTitle := FFReadString(El, 'title', R.Title);
+        R.HasLabel := FFReadString(El, 'label', R.LabelName);
+      end;
+      if FFReadArray(Obs, 'released', Rel) then
+      begin
+        R.HasReleased := True;
+        SetLength(R.Released, Rel.Count);
+        for J := 0 to Rel.Count - 1 do
+          if Rel.Items[J] is TJSONString then
+            R.Released[J] := (Rel.Items[J] as TJSONString).Value;
       end;
     end;
     Results[I] := R;
