@@ -19,6 +19,8 @@
     recv [--from a|b] [--timeout ms] wait for one frame and print it
     frame <seq>                     fake capture -> fixture JPEG (live when connected)
     meta <seq>                      send media.frame.meta (live when connected)
+    pwprobe [pattern] [--png]       PrintWindow ladder matrix over top-level windows
+    livecap [display]               real full-screen capture -> bin\livecap_N.jpg
     inspect                         dump the fake backend state
     exit                            quit (REPL only)
 
@@ -42,14 +44,24 @@ uses
   Freefall.Plan,
   Freefall.Privacy,
   Freefall.Backend,
-  Freefall.Backend.Fakes;
+  Freefall.Backend.Fakes,
+  Freefall.Images,
+  Freefall.Backend.Win.Dpi,
+  Freefall.Backend.Win.Capture,
+  Freefall.Backend.Win.Capture.Window,
+  Freefall.Backend.Win.WindowList,
+  Vcl.Graphics,
+  Vcl.Imaging.pngimage;
 
 var
   FA, FB: IFFTransport;
   FLive: IFFTransport;
   FBackends: TFFFakeBackends;
+  FWinCapture: IFFCapture;
   FIdCounter: Integer;
   FFrameSeq: Cardinal;
+  FShotSeq: Integer;
+  FDpiDetail: string;
   FSessionId: string;
 
 procedure Show(const S: string);
@@ -106,6 +118,69 @@ begin
     if I > 0 then
       Result := Result + ',';
     Result := Result + Names[I];
+  end;
+end;
+
+{ Clip a title for one-line harness output; MaxLen caps the visible part. }
+function Clip(const S: string; MaxLen: Integer): string;
+begin
+  if Length(S) > MaxLen then
+    Result := Copy(S, 1, MaxLen) + '.'
+  else
+    Result := S;
+end;
+
+function WinFailName(F: TFFWindowFailure): string;
+begin
+  case F of
+    wfHung: Result := 'skipped (window hung)';
+    wfBlank: Result := 'blank (ladder saw no paintable content)';
+    wfFailed: Result := 'failed (ladder exhausted: bounds or API)';
+  else
+    Result := 'failed';
+  end;
+end;
+
+{ Stage-2 spike helper: one top-down BGRA bitmap to a .png file on disk.
+  Rows are copied straight into a 24-bit TBitmap (alpha lane dropped),
+  then the RTL PNG writer saves it. Use for eyeballing PrintWindow output. }
+procedure SaveBmpAsPng(const APath: string; const ABitmap: TFFBitmap);
+var
+  Bmp: TBitmap;
+  Png: TPngImage;
+  Stream: TFileStream;
+  X, Y: Integer;
+  Dst, Src: PByte;
+begin
+  Bmp := TBitmap.Create;
+  Png := TPngImage.Create;
+  Stream := nil;
+  try
+    Bmp.PixelFormat := pf24bit;
+    Bmp.Width := ABitmap.Width;
+    Bmp.Height := ABitmap.Height;
+    { pf24bit rows count bottom-up and carry 3 bytes per pixel. }
+    for Y := 0 to ABitmap.Height - 1 do
+    begin
+      Dst := Bmp.ScanLine[ABitmap.Height - 1 - Y];
+      Src := @ABitmap.Pix[Y * ABitmap.Width * 4];
+      for X := 0 to ABitmap.Width - 1 do
+      begin
+        Dst^ := Src^;
+        Dst[1] := Src[1];
+        Dst[2] := Src[2];
+        Inc(Dst, 3);
+        Inc(Src, 4);
+      end;
+    end;
+    Png.Assign(Bmp);
+    Stream := TFileStream.Create(APath, fmCreate);
+    Png.SaveToStream(Stream);
+  finally
+    if Stream <> nil then
+      Stream.Free;
+    Png.Free;
+    Bmp.Free;
   end;
 end;
 
@@ -220,6 +295,8 @@ begin
   Show('  recv [--from a|b] [--timeout ms]');
   Show('  frame <seq>                     fake capture -> binary frame (live when connected)');
   Show('  meta <seq>                      media.frame.meta (live when connected)');
+  Show('  pwprobe [pattern] [--png]       PrintWindow ladder matrix (stage-2 spike)');
+  Show('  livecap [display]               real full-screen capture -> livecap_N.jpg');
   Show('  inspect                         fake backend state dump');
   Show('  exit                            quit');
 end;
@@ -404,6 +481,126 @@ begin
   if Length(Names) > 0 then
     S := S + ', ' + JoinStrings(Names);
   Show(S);
+end;
+
+{ ------- stage-2 spike commands ------- }
+
+procedure CmdPwProbe(const Args: TArray<string>);
+var
+  Pattern: string;
+  WantPng: Boolean;
+  A: string;
+  Tops: TArray<TFFTopWindow>;
+  Count, I, Rung: Integer;
+  Shot: TFFBitmap;
+  Fail: TFFWindowFailure;
+  Sw: TStopwatch;
+  BinDir: string;
+begin
+  Pattern := '';
+  WantPng := False;
+  for A in Args do
+    if SameText(A, '--png') then
+      WantPng := True
+    else if Pattern = '' then
+      Pattern := A;
+
+  Count := FFEnumerateTopWindows(Tops);
+  Show('pwprobe: ' + IntToStr(Count) + ' top-level windows enumerated');
+  if Pattern <> '' then
+    Show('title filter: ' + Pattern);
+
+  BinDir := ExtractFilePath(ParamStr(0)) + 'spike';
+  if WantPng then
+  begin
+    try
+      ForceDirectories(BinDir);
+    except
+      on E: Exception do
+      begin
+        Show('cannot create ' + BinDir + ': ' + E.Message);
+        WantPng := False;
+      end;
+    end;
+    if WantPng then
+      Show('where rung > 0: PNG dumps -> ' + BinDir);
+  end;
+
+  for I := 0 to Count - 1 do
+  begin
+    if (Pattern <> '') and
+       (Pos(UpperCase(Pattern), UpperCase(Tops[I].Title)) = 0) then
+      Continue;
+    Sw := TStopwatch.StartNew;
+    if FFPrintWindowLadder(Tops[I].Hwnd, Shot, Rung, Fail) then
+    begin
+      Show('#' + IntToStr(I) + ' pid=' + IntToStr(Integer(Tops[I].Pid)) +
+        ' rung=' + IntToStr(Rung) + ' ' + IntToStr(Shot.Width) + 'x' +
+        IntToStr(Shot.Height) + ' ' + IntToStr(Sw.ElapsedMilliseconds) +
+        'ms  "' + Clip(Tops[I].Title, 48) + '"');
+      if WantPng then
+        SaveBmpAsPng(BinDir + '\' + IntToStr(Integer(Tops[I].Pid)) + '_' +
+          IntToStr(I) + '.png', Shot);
+    end
+    else
+      Show('#' + IntToStr(I) + ' pid=' + IntToStr(Integer(Tops[I].Pid)) +
+        ' rung=0 (' + IntToStr(Sw.ElapsedMilliseconds) + 'ms) ' +
+        WinFailName(Fail) + '  "' + Clip(Tops[I].Title, 48) + '"');
+  end;
+  Show('pwprobe done');
+end;
+
+procedure CmdLiveCap(const Args: TArray<string>);
+var
+  Disps: TArray<TFFDisplayInfo>;
+  I, Idx: Integer;
+  Plan: TFFCapturePlan;
+  Frame: TFFFrame;
+  Err: string;
+  Path: string;
+  Stream: TFileStream;
+  Sw: TStopwatch;
+begin
+  if FWinCapture = nil then
+    FWinCapture := FFMakeWinCapture;
+
+  Disps := FWinCapture.Displays;
+  Show('displays: ' + IntToStr(Length(Disps)));
+  for I := 0 to High(Disps) do
+    Show('  [' + IntToStr(I) + '] ' + IntToStr(Round(Disps[I].WidthPt)) +
+      'x' + IntToStr(Round(Disps[I].HeightPt)) + ' at (' +
+      IntToStr(Round(Disps[I].Origin[0])) + ', ' +
+      IntToStr(Round(Disps[I].Origin[1])) + ')');
+
+  Idx := 0;
+  if Length(Args) > 0 then
+    Idx := StrToIntDef(Args[0], 0);
+  if (Idx < 0) or (Idx >= Length(Disps)) then
+  begin
+    Show('display ' + IntToStr(Idx) + ' not found');
+    Exit;
+  end;
+
+  Plan := Default(TFFCapturePlan);
+  Inc(FShotSeq);
+  Path := ExtractFilePath(ParamStr(0)) + 'livecap_' + IntToStr(Idx) + '_' +
+    IntToStr(FShotSeq) + '.jpg';
+  Sw := TStopwatch.StartNew;
+  if not FWinCapture.Grab(Cardinal(Idx), Plan, Frame, Err) then
+  begin
+    Show('grab failed: ' + Err);
+    Exit;
+  end;
+  Show('grabbed ' + IntToStr(Frame.Width) + 'x' + IntToStr(Frame.Height) +
+    ', ' + IntToStr(Length(Frame.Jpeg)) + ' bytes in ' +
+    IntToStr(Sw.ElapsedMilliseconds) + ' ms');
+  Stream := TFileStream.Create(Path, fmCreate);
+  try
+    Stream.Write(Frame.Jpeg[0], Length(Frame.Jpeg));
+  finally
+    Stream.Free;
+  end;
+  Show('saved: ' + Path);
 end;
 
 { ------- the scripted demo ------- }
@@ -1057,6 +1254,10 @@ begin
     CmdFrame(Args)
   else if Low = 'meta' then
     CmdMeta(Args)
+  else if Low = 'pwprobe' then
+    CmdPwProbe(Args)
+  else if Low = 'livecap' then
+    CmdLiveCap(Args)
   else if Low = 'inspect' then
     CmdInspect
   else if (Low = 'exit') or (Low = 'quit') then
@@ -1125,9 +1326,14 @@ end;
 begin
   FIdCounter := 0;
   FFrameSeq := 0;
+  FShotSeq := 0;
   FSessionId := 'harness-session';
   FFMakeMemPair(FA, FB);
   FBackends := FFMakeFakeBackends(False, Default(TFFTargetBinding));
+  if not FFEnsureProcessDpiAware(FDpiDetail) then
+    Show('dpi: ' + FDpiDetail + ' (coordinates may virtualise)')
+  else
+    Show('dpi: ' + FDpiDetail);
   try
     Main;
   except

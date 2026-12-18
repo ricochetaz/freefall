@@ -9,7 +9,7 @@ interface
 
 uses
   System.SysUtils, System.Classes, System.Generics.Collections,
-  Freefall.Protocol.Types;
+  Freefall.Lines, Freefall.Protocol.Types;
 
 type
   TFFButton = (bLeft, bRight, bMiddle);
@@ -32,6 +32,18 @@ type
   end;
 
   TFFPlannedEventList = array of TFFPlannedEvent;
+
+  { How the pixels of one frame map to global points, mirroring plan::Mapping.
+    Region is the area the frame shows [x, y, w, h] in global points; frame is
+    the [width, height] of the frame in pixels. }
+  TFFMapping = record
+    RegionX: Double;
+    RegionY: Double;
+    RegionW: Double;
+    RegionH: Double;
+    FrameW: Integer;
+    FrameH: Integer;
+  end;
 
   { What the agent holds after posting: keys pressed and not released, mouse
     buttons, where the last move went and where the first held button went down
@@ -61,6 +73,24 @@ type
 { "hold mouse right" parses to the key mouse_right: that button. }
 function MouseButtonFromKey(const AKey: string; out AButton: TFFButton): Boolean;
 function ButtonName(AButton: TFFButton): string;
+
+{ Map one frame-pixel point to global points. Out of frame gives the exact
+  Rust error. Mirrors Mapping::to_global. }
+function FFMappingToGlobal(const AMap: TFFMapping; APX: Integer; APY: Integer;
+  out AX: Double; out AY: Double; out AErr: string): Boolean;
+
+{ Events for a parsed line, in the order Rust plan() produces them. Notes
+  lkDrag moves to the start, presses, moves to the end and lifts; click moves
+  then posts N down/up pairs; press goes down through the keys then up in
+  reverse. Element/open/no-input kinds carry no pointer events. A mapping fail
+  (point outside the frame) gives FFMappingToGlobal's error. Mirrors plan(). }
+function FFLinePlan(const ALine: TFFLine; const AMap: TFFMapping;
+  out AEvents: TFFPlannedEventList; out AErr: string): Boolean;
+
+{ One event as the string Dry-run reports (`observed.planned`). Coordinates
+  are one decimal place, rounded half-to-even like Rust's format. Mirrors the
+  Display impl for PlannedEvent. }
+function FFEventText(const AEvent: TFFPlannedEvent): string;
 
 implementation
 
@@ -227,6 +257,278 @@ begin
   FKeys.Clear;
   FButtons.Clear;
   FHasPressedAt := False;
+end;
+
+{ ---- stage 3: mapping, plan builder, wire event text ---- }
+
+function FFMappingToGlobal(const AMap: TFFMapping; APX: Integer; APY: Integer;
+  out AX: Double; out AY: Double; out AErr: string): Boolean;
+begin
+  if (APX < 0) or (APY < 0) or (APX >= AMap.FrameW) or (APY >= AMap.FrameH) then
+  begin
+    AErr := 'bad_command: point outside the frame';
+    Exit(False);
+  end;
+  AX := AMap.RegionX + (APX + 0.5) * (AMap.RegionW / AMap.FrameW);
+  AY := AMap.RegionY + (APY + 0.5) * (AMap.RegionH / AMap.FrameH);
+  Result := True;
+end;
+
+function FFButtonOf(ALineBtn: TFFLineButton): TFFButton;
+begin
+  case ALineBtn of
+    llbLeft: Result := bLeft;
+    llbRight: Result := bRight;
+  else
+    Result := bMiddle;
+  end;
+end;
+
+procedure FFAddEvent(var AList: TFFPlannedEventList;
+  const AEvent: TFFPlannedEvent);
+begin
+  SetLength(AList, Length(AList) + 1);
+  AList[High(AList)] := AEvent;
+end;
+
+function FFAddMove(const AMap: TFFMapping; APX: Integer; APY: Integer;
+  var AList: TFFPlannedEventList; out AErr: string): Boolean;
+var
+  GX: Double;
+  GY: Double;
+  E: TFFPlannedEvent;
+begin
+  if not FFMappingToGlobal(AMap, APX, APY, GX, GY, AErr) then
+    Exit(False);
+  E.Kind := pekMouseMove;
+  E.X := GX;
+  E.Y := GY;
+  FFAddEvent(AList, E);
+  Result := True;
+end;
+
+function FFLinePlan(const ALine: TFFLine; const AMap: TFFMapping;
+  out AEvents: TFFPlannedEventList; out AErr: string): Boolean;
+var
+  E: TFFPlannedEvent;
+  Btn: TFFButton;
+  I: Integer;
+begin
+  SetLength(AEvents, 0);
+  AErr := '';
+
+  case ALine.Kind of
+    lkMove:
+      Result := FFAddMove(AMap, ALine.X, ALine.Y, AEvents, AErr);
+
+    lkClick:
+      begin
+        if not FFAddMove(AMap, ALine.X, ALine.Y, AEvents, AErr) then
+          Exit(False);
+        for I := 1 to ALine.Clicks do
+        begin
+          E.Kind := pekMouseDown;
+          E.Button := FFButtonOf(ALine.Button);
+          FFAddEvent(AEvents, E);
+          E.Kind := pekMouseUp;
+          FFAddEvent(AEvents, E);
+        end;
+        Result := True;
+      end;
+
+    lkDouble:
+      begin
+        if not FFAddMove(AMap, ALine.X, ALine.Y, AEvents, AErr) then
+          Exit(False);
+        for I := 1 to 2 do
+        begin
+          E.Kind := pekMouseDown;
+          E.Button := bLeft;
+          FFAddEvent(AEvents, E);
+          E.Kind := pekMouseUp;
+          FFAddEvent(AEvents, E);
+        end;
+        Result := True;
+      end;
+
+    lkDrag:
+      begin
+        if not FFAddMove(AMap, ALine.X, ALine.Y, AEvents, AErr) then
+          Exit(False);
+        E.Kind := pekMouseDown;
+        E.Button := bLeft;
+        FFAddEvent(AEvents, E);
+        if not FFAddMove(AMap, ALine.X2, ALine.Y2, AEvents, AErr) then
+          Exit(False);
+        E.Kind := pekMouseUp;
+        E.Button := bLeft;
+        FFAddEvent(AEvents, E);
+        Result := True;
+      end;
+
+    lkScroll:
+      begin
+        if not FFAddMove(AMap, ALine.X, ALine.Y, AEvents, AErr) then
+          Exit(False);
+        E.Kind := pekScroll;
+        E.DX := ALine.DX;
+        E.DY := ALine.DY;
+        FFAddEvent(AEvents, E);
+        Result := True;
+      end;
+
+    lkType:
+      begin
+        E.Kind := pekUnicode;
+        E.Text := ALine.Text;
+        FFAddEvent(AEvents, E);
+        Result := True;
+      end;
+
+    lkPress:
+      begin
+        for I := 0 to High(ALine.Keys) do
+        begin
+          E.Kind := pekKeyDown;
+          E.Key := ALine.Keys[I];
+          FFAddEvent(AEvents, E);
+        end;
+        for I := High(ALine.Keys) downto 0 do
+        begin
+          E.Kind := pekKeyUp;
+          E.Key := ALine.Keys[I];
+          FFAddEvent(AEvents, E);
+        end;
+        Result := True;
+      end;
+
+    lkHold:
+      begin
+        if MouseButtonFromKey(ALine.Key, Btn) then
+        begin
+          E.Kind := pekMouseDown;
+          E.Button := Btn;
+        end
+        else
+        begin
+          E.Kind := pekKeyDown;
+          E.Key := ALine.Key;
+        end;
+        FFAddEvent(AEvents, E);
+        Result := True;
+      end;
+
+    lkRelease:
+      begin
+        if ALine.Key = 'all' then
+          Result := True
+        else
+        begin
+          if MouseButtonFromKey(ALine.Key, Btn) then
+          begin
+            E.Kind := pekMouseUp;
+            E.Button := Btn;
+          end
+          else
+          begin
+            E.Kind := pekKeyUp;
+            E.Key := ALine.Key;
+          end;
+          FFAddEvent(AEvents, E);
+          Result := True;
+        end;
+      end;
+
+    lkWait:
+      begin
+        E.Kind := pekSleep;
+        E.Ms := ALine.Ms;
+        FFAddEvent(AEvents, E);
+        Result := True;
+      end;
+
+  else
+    Result := True;
+  end;
+end;
+
+function FFCharCount(const S: string): Integer;
+var
+  I: Integer;
+  C: Integer;
+begin
+  Result := 0;
+  I := 1;
+  while I <= Length(S) do
+  begin
+    Inc(Result);
+    C := Ord(S[I]);
+    if (C >= $D800) and (C <= $DBFF) and (I < Length(S)) then
+    begin
+      C := Ord(S[I + 1]);
+      if (C >= $DC00) and (C <= $DFFF) then
+        Inc(I, 2)
+      else
+        Inc(I);
+    end
+    else
+      Inc(I);
+  end;
+end;
+
+function FFFmt1(V: Double): string;
+var
+  T: Int64;
+  Frac: Double;
+  AbsV: Double;
+  Neg: Boolean;
+begin
+  Neg := V < 0;
+  if Neg then
+    AbsV := -V
+  else
+    AbsV := V;
+  T := Trunc(AbsV * 10.0);
+  Frac := AbsV * 10.0 - T;
+  if (Frac > 0.5) or ((Frac = 0.5) and (T mod 2 = 1)) then
+    Inc(T);
+  if Neg then
+    Result := '-' + IntToStr(T div 10) + '.' + IntToStr(T mod 10)
+  else
+    Result := IntToStr(T div 10) + '.' + IntToStr(T mod 10);
+end;
+
+function FFEventText(const AEvent: TFFPlannedEvent): string;
+  function Word(const B: TFFButton): string;
+  begin
+    case B of
+      bLeft: Result := 'left';
+      bRight: Result := 'right';
+    else
+      Result := 'middle';
+    end;
+  end;
+begin
+  case AEvent.Kind of
+    pekMouseMove:
+      Result := 'mouse_move ' + FFFmt1(AEvent.X) + ' ' + FFFmt1(AEvent.Y);
+    pekMouseDown:
+      Result := 'mouse_down ' + Word(AEvent.Button);
+    pekMouseUp:
+      Result := 'mouse_up ' + Word(AEvent.Button);
+    pekScroll:
+      Result := 'scroll ' + IntToStr(AEvent.DX) + ' ' + IntToStr(AEvent.DY);
+    pekKeyDown:
+      Result := 'key_down ' + AEvent.Key;
+    pekKeyUp:
+      Result := 'key_up ' + AEvent.Key;
+    pekUnicode:
+      Result := 'unicode ' + IntToStr(FFCharCount(AEvent.Text)) + ' chars';
+    pekSleep:
+      Result := 'sleep ' + IntToStr(Integer(AEvent.Ms));
+  else
+    Result := '';
+  end;
 end;
 
 end.

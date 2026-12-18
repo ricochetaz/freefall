@@ -11,7 +11,9 @@ uses
   Test.Types,
   Test.Json,
   Test.Media,
+  Test.Lines,
   Test.Plan,
+  Test.Session,
   Test.Schema,
   Test.Envelope,
   Test.Transport,
@@ -30,7 +32,9 @@ begin
     TDUnitX.RegisterTestFixture(TTypesTests);
     TDUnitX.RegisterTestFixture(TJsonTests);
     TDUnitX.RegisterTestFixture(TMediaTests);
+    TDUnitX.RegisterTestFixture(TLinesTests);
     TDUnitX.RegisterTestFixture(TPlanTests);
+    TDUnitX.RegisterTestFixture(TSessionTests);
     TDUnitX.RegisterTestFixture(TSchemaTests);
     TDUnitX.RegisterTestFixture(TEnvelopeTests);
     TDUnitX.RegisterTestFixture(TTransportTests);
