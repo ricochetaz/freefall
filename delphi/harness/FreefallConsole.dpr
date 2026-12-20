@@ -21,6 +21,7 @@
     meta <seq>                      send media.frame.meta (live when connected)
     pwprobe [pattern] [--png]       PrintWindow ladder matrix over top-level windows
     livecap [display]               real full-screen capture -> bin\livecap_N.jpg
+    ax [pid|title-substring] [--all] live UIA tree dump (read-only)
     loop                            scripted TFFClient session round trip
     inspect                         dump the fake backend state
     exit                            quit (REPL only)
@@ -55,6 +56,7 @@ uses
   Freefall.Backend.Win.Capture.Window,
   Freefall.Backend.Win.WindowList,
   Freefall.Backend.Win.Probe,
+  Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Hooks,
   Freefall.Backend.Win.Input,
   Vcl.Graphics,
@@ -307,6 +309,7 @@ begin
   Show('  loop                            scripted TFFClient session round trip');
   Show('  inspect                         fake backend state dump');
   Show('  win                             stage-4 Win backend wiring (input/probe/monitor)');
+  Show('  ax [pid|title] [--all]          live UIA tree dump (read-only)');
   Show('  exit                            quit');
 end;
 
@@ -571,6 +574,130 @@ begin
     Monitor.Free;
   end;
   Backends.Input := nil;
+end;
+
+{ Live UIA tree dump, read-only (no Act): pick a window by pid or title
+  substring (default the topmost one), bind the target from the probe list,
+  and read that app's accessibility tree through the real COM backend.
+  --all walks every matching window instead of the first match. }
+procedure CmdAx(const Args: TArray<string>);
+const
+  FFMaxLines = 80;
+var
+  Tops: TArray<TFFTopWindow>;
+  Wins: TArray<TFFWindowEntry>;
+  Count, I, J, Shown, TotalNodes, PidFilter: Integer;
+  Filter: string;
+  All: Boolean;
+  Target: TFFTargetBinding;
+  Region: TFFRect4;
+  Frame: TFFUInt2;
+  Ax: IFFAccessibility;
+  Nodes: TArray<TFFAxNode>;
+  Err: string;
+  Found: Boolean;
+
+  procedure WalkNode(const ANode: TFFAxNode; ADepth: Integer);
+  var
+    K: Integer;
+    Line: string;
+  begin
+    Inc(TotalNodes);
+    if Shown >= FFMaxLines then
+      Exit;
+    Inc(Shown);
+    Line := StringOfChar(' ', ADepth * 2) + ANode.Role;
+    if ANode.Title <> '' then
+      Line := Line + ' "' + Clip(ANode.Title, 40) + '"';
+    if ANode.LabelName <> '' then
+      Line := Line + ' [' + Clip(ANode.LabelName, 30) + ']';
+    if ANode.Value <> '' then
+      Line := Line + ' = ' + Clip(ANode.Value, 40);
+    if not ANode.Enabled then
+      Line := Line + ' (off)';
+    Show(Line);
+    for K := 0 to High(ANode.Children) do
+      WalkNode(ANode.Children[K], ADepth + 1);
+  end;
+
+begin
+  Shown := 0;
+  Filter := '';
+  All := False;
+  for I := 0 to High(Args) do
+    if SameText(Args[I], '--all') then
+      All := True
+    else if Filter = '' then
+      Filter := Args[I]
+    else
+    begin
+      Show('usage: ax [pid|title-substring] [--all]');
+      Exit;
+    end;
+
+  Count := FFEnumerateTopWindows(Tops);
+  if Count = 0 then
+  begin
+    Show('no top-level windows');
+    Exit;
+  end;
+  Wins := FFWindows;
+  PidFilter := StrToIntDef(Filter, -1);
+
+  for I := 0 to Count - 1 do
+  begin
+    if Filter <> '' then
+      if PidFilter >= 0 then
+      begin
+        if Cardinal(PidFilter) <> Tops[I].Pid then
+          Continue;
+      end
+      else if Pos(UpperCase(Filter), UpperCase(Tops[I].Title)) = 0 then
+        Continue;
+
+    Found := False;
+    for J := 0 to High(Wins) do
+      if Wins[J].Info.Owner.Pid = Tops[I].Pid then
+      begin
+        Found := True;
+        Target := Wins[J].Info.Owner;
+        Region := Wins[J].Info.Rect;
+        Break;
+      end;
+    if not Found then
+    begin
+      Show('  skip pid=' + IntToStr(Tops[I].Pid) + ': no probe binding');
+      Continue;
+    end;
+
+    Frame[0] := Round(Region[2]);
+    Frame[1] := Round(Region[3]);
+    if Ax = nil then
+    begin
+      Ax := FFMakeWinAx(False, Err);
+      if (Ax = nil) or (Err <> '') then
+      begin
+        Show('ax backend: ' + Err);
+        Exit;
+      end;
+    end;
+
+    TotalNodes := 0;
+    if not Ax.Tree(Target, Region, Frame, Nodes, Err) then
+    begin
+      Show('  tree pid=' + IntToStr(Tops[I].Pid) + ': ' + Err);
+      Continue;
+    end;
+    Show('" ' + Clip(Tops[I].Title, 60) + '" pid=' + IntToStr(Tops[I].Pid) +
+      ' rect=' + IntToStr(Round(Region[2])) + 'x' + IntToStr(Round(Region[3])));
+    for J := 0 to High(Nodes) do
+      WalkNode(Nodes[J], 0);
+    Show('  roots=' + IntToStr(Length(Nodes)) + ' nodes=' + IntToStr(TotalNodes));
+    if not All then
+      Exit;
+  end;
+  if Shown >= FFMaxLines then
+    Show('  ... output capped at ' + IntToStr(FFMaxLines) + ' lines');
 end;
 
 { ------- stage-2 spike commands ------- }
@@ -1703,6 +1830,8 @@ begin
     CmdInspect
   else if Low = 'win' then
     CmdWin
+  else if Low = 'ax' then
+    CmdAx(Args)
   else if (Low = 'exit') or (Low = 'quit') then
     Result := False
   else

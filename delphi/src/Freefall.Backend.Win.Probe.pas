@@ -86,6 +86,9 @@ type
   { One window with its process instance, as FFWindowInfos reports it. }
   TFFWindowEntry = record
     Hwnd: NativeInt;
+    { The window UI Automation starts from: for a Store frame the app's own
+      CoreWindow child, otherwise the window itself (win/ax.rs owner_of). }
+    OwnerHwnd: NativeInt;
     Info: TFFWindowInfo;
   end;
 
@@ -291,6 +294,7 @@ begin
     if not AStartTime(Owner.Pid, StartTime) then
       Continue;
     E.Hwnd := W.Hwnd;
+    E.OwnerHwnd := Owner.Hwnd;
     E.Info.Owner.Pid := Owner.Pid;
     E.Info.Owner.StartTime := StartTime;
     E.Info.Rect[0] := W.Bounds[0];
