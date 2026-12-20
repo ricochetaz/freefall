@@ -13,10 +13,13 @@
   blacks out everything outside the keep rects (global coordinates), Region
   crops to a sub-rectangle (global coordinates, all-zero means the whole
   monitor). Frames go through Freefall.Images: downscale to <= 1920 wide,
-  JPEG quality band 70-80. Private-mode compositing lives in
-  Freefall.Backend.Win.Capture.Window and joins Grab when target bindings
-  land (stage 3). StartTime on Windows entries stays 0 - the process-probe
-  stage pins it. }
+  JPEG quality band 70-80. The Private path (APlan.HasKeep) leaves DXGI alone:
+  it enumerates the bound target's own top windows, PrintWindow-ladder each,
+  composites them on black over the plan's region, stamps the frame with the
+  plan's owner, and fails closed when nothing capturable is on screen - never
+  a fallback to the monitor (mirrors clients/windows/src/win/capture.rs).
+  StartTime on Windows entries stays 0 - the process-probe stage pins it, so
+  window selection filters by pid only. }
 
 interface
 
@@ -25,7 +28,7 @@ uses
   Winapi.DXGI1_2, Winapi.D3D11, Winapi.D3DCommon, Winapi.DxgiFormat,
   Freefall.Backend, Freefall.Privacy, Freefall.Protocol.Types,
   Freefall.Images, Freefall.Backend.Win.Display,
-  Freefall.Backend.Win.WindowList;
+  Freefall.Backend.Win.WindowList, Freefall.Backend.Win.Capture.Window;
 
 type
   TFFWinCapture = class(TInterfacedObject, IFFCapture)
@@ -50,7 +53,13 @@ type
       out AErr: string): Boolean;
     function GrabDesk(const ACropRect: TRect; const APlan: TFFCapturePlan;
       out AFrame: TFFFrame; out AErr: string): Boolean;
-    function Finish(const ABitmap: TFFBitmap; AOriginX, AOriginY: Integer;
+    { Private-mode grab: the bound target's own windows, PrintWindow-laddered,
+      composited on black over the region; fails closed, never the monitor. }
+    function GrabPrivate(const APlan: TFFCapturePlan; const ACropRect: TRect;
+      out AFrame: TFFFrame; out AErr: string): Boolean;
+    { JPEG-encode ABitmap, state the post-downscale geometry and stamp the
+      frame owner from the plan. }
+    function EncodeBitmap(const ABitmap: TFFBitmap;
       const APlan: TFFCapturePlan; out AFrame: TFFFrame;
       out AErr: string): Boolean;
   public
@@ -340,8 +349,7 @@ begin
             ACropRect.Bottom - ACropRect.Top, Bitmap) then
         begin
           FFails := 0;
-          Result := Finish(Bitmap, ACropRect.Left, ACropRect.Top, APlan,
-            AFrame, AErr);
+          Result := EncodeBitmap(Bitmap, APlan, AFrame, AErr);
           Break;
         end;
       finally
@@ -423,51 +431,16 @@ begin
       DeleteObject(DIB);
     ReleaseDC(0, ScreenDC);
   end;
-  Result := Finish(Bitmap, ACropRect.Left, ACropRect.Top, APlan, AFrame, AErr);
+  Result := EncodeBitmap(Bitmap, APlan, AFrame, AErr);
 end;
 
-function TFFWinCapture.Finish(const ABitmap: TFFBitmap; AOriginX,
-  AOriginY: Integer; const APlan: TFFCapturePlan; out AFrame: TFFFrame;
-  out AErr: string): Boolean;
+function TFFWinCapture.EncodeBitmap(const ABitmap: TFFBitmap;
+  const APlan: TFFCapturePlan; out AFrame: TFFFrame; out AErr: string): Boolean;
 var
-  CX, CY, K, KX0, KY0, KX1, KY1: Integer;
-  GX, GY: Integer;
-  Cover: Boolean;
   FW, FH: Cardinal;
 begin
   Result := False;
   AErr := '';
-
-  { Keep-mask: black out everything outside the keep rects (global px).
-    Per-pixel scan; the keep list is tiny, this is not a hot path. }
-  if APlan.HasKeep and (Length(APlan.Keep) > 0) then
-    for CY := 0 to ABitmap.Height - 1 do
-      for CX := 0 to ABitmap.Width - 1 do
-      begin
-        GX := AOriginX + CX;
-        GY := AOriginY + CY;
-        Cover := False;
-        for K := 0 to High(APlan.Keep) do
-        begin
-          KX0 := Round(APlan.Keep[K][0]);
-          KY0 := Round(APlan.Keep[K][1]);
-          KX1 := KX0 + Round(APlan.Keep[K][2]);
-          KY1 := KY0 + Round(APlan.Keep[K][3]);
-          if (GX >= KX0) and (GX < KX1) and (GY >= KY0) and (GY < KY1) then
-          begin
-            Cover := True;
-            Break;
-          end;
-        end;
-        if not Cover then
-        begin
-          K := (CY * ABitmap.Width + CX) * 4;
-          ABitmap.Pix[K] := 0;
-          ABitmap.Pix[K + 1] := 0;
-          ABitmap.Pix[K + 2] := 0;
-          ABitmap.Pix[K + 3] := 0;
-        end;
-      end;
 
   { Encode. FFEncodeJpeg downscales to <= 1920 wide itself; the frame
     meta must state the post-downscale geometry. }
@@ -485,8 +458,62 @@ begin
   end;
   AFrame.Width := FW;
   AFrame.Height := FH;
-  AFrame.HasOwner := False;
+  { Full-screen frames carry no owner; a Private frame is attributed to the
+    bound instance the plan names (FrameGuard then checks it). }
+  AFrame.HasOwner := APlan.HasOwner;
+  AFrame.Owner := APlan.Owner;
   Result := True;
+end;
+
+function TFFWinCapture.GrabPrivate(const APlan: TFFCapturePlan;
+  const ACropRect: TRect; out AFrame: TFFFrame; out AErr: string): Boolean;
+var
+  Tops: TArray<TFFTopWindow>;
+  Mine: TArray<TFFTopWindow>;
+  Count, I: Integer;
+  Canvas: TFFBitmap;
+  Notes: string;
+begin
+  Result := False;
+  AErr := '';
+  AFrame := Default(TFFFrame);
+
+  if not APlan.HasOwner then
+  begin
+    AErr := 'capture: Private mode without a bound target';
+    Exit;
+  end;
+
+  { The bound target's own top windows, z-order preserved (topmost first, the
+    order FFEnumerateTopWindows yields). Filtering by pid only: the start-time
+    pin waits for the process-probe stage, and a pid collision is caught by the
+    FrameGuard on the frame it stamps. }
+  Count := FFEnumerateTopWindows(Tops);
+  SetLength(Mine, 0);
+  for I := 0 to Count - 1 do
+    if Tops[I].Pid = APlan.Owner.Pid then
+    begin
+      SetLength(Mine, Length(Mine) + 1);
+      Mine[High(Mine)] := Tops[I];
+    end;
+
+  if Length(Mine) = 0 then
+  begin
+    AErr := 'capture: no window of the target app on screen';
+    Exit;
+  end;
+
+  { Composite on black over the region; a hung/blank/failed window is skipped
+    inside the ladder, and nothing painted is an honest failure (fail closed). }
+  if not FFComposeWindowCanvas(ACropRect, Mine, Canvas, Notes) then
+  begin
+    AErr := 'capture: no window of the target app on screen';
+    if Notes <> '' then
+      AErr := AErr + ' (' + Notes + ')';
+    Exit;
+  end;
+
+  Result := EncodeBitmap(Canvas, APlan, AFrame, AErr);
 end;
 
 function TFFWinCapture.Grab(ADisplay: Cardinal; const APlan: TFFCapturePlan;
@@ -530,6 +557,11 @@ begin
     CropRect.Right := CR;
     CropRect.Bottom := CB;
   end;
+
+  { Private mode (HasKeep): composite the bound target's own windows on black,
+    never the monitor. Fails closed when nothing capturable is on screen. }
+  if APlan.HasKeep then
+    Exit(GrabPrivate(APlan, CropRect, AFrame, AErr));
 
   { Prefer duplication; it stays cached, so steady-state captures cost one
     GPU copy. Any failure here falls straight to the GDI route. }

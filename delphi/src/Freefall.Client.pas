@@ -594,9 +594,10 @@ var
   RemMs: Double;
   RemI: Int64;
   Rem: Cardinal;
-  I: Integer;
+  I, J: Integer;
   InputBackend: string;
   ClientName: string;
+  Carry: TFFDisplayInfo;
 begin
   AErr := '';
   Result := False;
@@ -618,6 +619,26 @@ begin
   end;
 
   InfoList := FBackends.Capture.Displays;
+
+  { The brain reads frame geometry off the first listed display until frame
+    metadata arrives (parity session.rs start): on Windows with a bound target
+    (Private), the bound display takes the head slot - the same move Rust
+    makes with displays[..=index].rotate_right(1). Full-screen (unbound) and
+    non-Windows clients keep the backend enumeration order. }
+  if (FCfg.Platform = 'windows') and (FCfg.BoundName <> '') then
+    for I := 0 to High(InfoList) do
+      if InfoList[I].Id = FCfg.Display then
+      begin
+        if I > 0 then
+        begin
+          Carry := InfoList[I];
+          for J := I downto 1 do
+            InfoList[J] := InfoList[J - 1];
+          InfoList[0] := Carry;
+        end;
+        Break;
+      end;
+
   Disps := TJSONArray.Create;
   try
     for I := 0 to High(InfoList) do

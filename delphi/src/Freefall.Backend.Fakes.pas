@@ -31,12 +31,14 @@ type
   TFakeCapture = class(TInterfacedObject, IFFCapture)
   public
     Display: TFFDisplayInfo;
+    Extra: TArray<TFFDisplayInfo>;
     WindowList: TArray<TFFWindowInfo>;
     HasOwner: Boolean;
     Owner: TFFTargetBinding;
     Grabs: Integer;
     constructor Create;
     procedure Refresh;
+    procedure AddExtraDisplay(const ADisplay: TFFDisplayInfo);
     function Displays: TArray<TFFDisplayInfo>;
     function DisplayBounds(ADisplay: Cardinal; out ARect: TFFRect4): Boolean;
     function Windows: TArray<TFFWindowInfo>;
@@ -130,14 +132,26 @@ begin
   { the fake already answers from fixed state }
 end;
 
-function TFakeCapture.Displays: TArray<TFFDisplayInfo>;
+procedure TFakeCapture.AddExtraDisplay(const ADisplay: TFFDisplayInfo);
 begin
-  SetLength(Result, 1);
+  SetLength(Extra, Length(Extra) + 1);
+  Extra[High(Extra)] := ADisplay;
+end;
+
+function TFakeCapture.Displays: TArray<TFFDisplayInfo>;
+var
+  I: Integer;
+begin
+  SetLength(Result, Length(Extra) + 1);
   Result[0] := Display;
+  for I := 0 to High(Extra) do
+    Result[I + 1] := Extra[I];
 end;
 
 function TFakeCapture.DisplayBounds(ADisplay: Cardinal;
   out ARect: TFFRect4): Boolean;
+var
+  I: Integer;
 begin
   if ADisplay = Display.Id then
   begin
@@ -148,7 +162,19 @@ begin
     Result := True;
   end
   else
+  begin
     Result := False;
+    for I := 0 to High(Extra) do
+      if ADisplay = Extra[I].Id then
+      begin
+        ARect[0] := Extra[I].Origin[0];
+        ARect[1] := Extra[I].Origin[1];
+        ARect[2] := Extra[I].WidthPt;
+        ARect[3] := Extra[I].HeightPt;
+        Result := True;
+        Break;
+      end;
+  end;
 end;
 
 function TFakeCapture.Windows: TArray<TFFWindowInfo>;

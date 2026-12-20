@@ -27,13 +27,18 @@ type
 
   { What one frame may show. Region is in global points; when Keep is set
     (Private mode) everything outside those rects is blacked out; Windows
-    counts the target's windows in the frame. }
+    counts the target's windows in the frame. Owner is the bound instance a
+    Private frame is attributed to (HasOwner False on a full-screen frame):
+    the capture backend picks its windows by Owner.Pid and stamps the frame
+    with Owner so the FrameGuard can check it. }
   TFFCapturePlan = record
     Region: TFFRect4;
     HasKeep: Boolean;
     Keep: TArray<TFFRect4>;
     HasWindows: Boolean;
     Windows: Cardinal;
+    HasOwner: Boolean;
+    Owner: TFFTargetBinding;
   end;
 
   { One accessibility node as an OS backend reads it, rect in frame pixels.
@@ -412,6 +417,8 @@ begin
   APlan.Keep := Mine;
   APlan.HasWindows := True;
   APlan.Windows := Cardinal(Length(Mine));
+  APlan.HasOwner := True;
+  APlan.Owner := ABinding;
   Exit(True);
 end;
 

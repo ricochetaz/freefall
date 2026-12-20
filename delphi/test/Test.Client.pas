@@ -14,8 +14,8 @@ uses
   DUnitX.TestFramework, System.SysUtils, System.Json,
   Freefall.Protocol.Types, Freefall.Protocol.Json, Freefall.Protocol.Media,
   Freefall.Protocol.Envelope, Freefall.Transport, Freefall.Safety,
-  Freefall.Session, Freefall.Privacy, Freefall.Backend.Fakes,
-  Freefall.Client;
+  Freefall.Session, Freefall.Privacy, Freefall.Backend,
+  Freefall.Backend.Fakes, Freefall.Client;
 
 type
   TClientTests = class
@@ -25,6 +25,8 @@ type
   public
     [Test]
     procedure StartSendsCreateAndStoresSession;
+    [Test]
+    procedure StartOrdersBoundDisplayFirstWhenPrivate;
     [Test]
     procedure StartTimesOutWithoutBrain;
     [Test]
@@ -66,7 +68,8 @@ var
   stay alive in the caller (it owns the fake objects). }
 procedure MakeClient(out AClient: TFFClient; out AB: IFFTransport;
   out AFab: TFFFakeBackends; AMode: TFFMode; AConfirm: TFFConfirmPolicy;
-  const ABoundName: string = ''; AHasTarget: Boolean = False);
+  const ABoundName: string = ''; AHasTarget: Boolean = False;
+  ADisplay: Cardinal = 1);
 var
   A: IFFTransport;
   Cfg: TFFClientConfig;
@@ -82,7 +85,7 @@ begin
   Cfg.ClientName := '';
   Cfg.BoundName := ABoundName;
   Cfg.DriveConsent := False;
-  Cfg.Display := 1;
+  Cfg.Display := ADisplay;
   AClient := TFFClient.Create(A, AFab.Backends, Cfg);
 end;
 
@@ -214,6 +217,52 @@ begin
     Assert.IsFalse(C.Start(1000, Err));
     Assert.IsTrue(Err = 'no session.created from the brain');
     Assert.IsFalse(C.HasSession);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.StartOrdersBoundDisplayFirstWhenPrivate;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Second: TFFDisplayInfo;
+  Data: TJSONObject;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  Arr: TJSONArray;
+  Id: Double;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, 'Target App', True, 2);
+  try
+    Second.Id := 2;
+    Second.WidthPt := 1920;
+    Second.HeightPt := 1080;
+    Second.Scale := 1;
+    Second.Origin[0] := 1280;
+    Second.Origin[1] := 0;
+    Fab.Capture.AddExtraDisplay(Second);
+
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'session.create', 'event name');
+      Assert.IsTrue(FFReadArray(Env.Data, 'displays', Arr), 'displays array');
+      Assert.IsTrue(Arr.Count = 2, 'both displays listed');
+      Assert.IsTrue(FFReadNumber(Arr.Items[0] as TJSONObject, 'id', Id)
+        and (Id = 2.0), 'the bound display heads the list');
+      Assert.IsTrue(FFReadNumber(Arr.Items[1] as TJSONObject, 'id', Id)
+        and (Id = 1.0), 'the other display follows');
+    finally
+      Env.Free;
+    end;
   finally
     C.Free;
   end;

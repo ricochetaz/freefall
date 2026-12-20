@@ -44,7 +44,7 @@ Read this before editing anything under `delphi/`.
 - Use `Assert.IsTrue(Length(X) = N)` instead of `Assert.AreEqual(N, Length(X))`
   - integer literals need no generic inference and E2532 disappears.
 - After changing `src\`, rerun the full suite via `test.cmd`; it must stay at
-  zero failures. The suite currently has 58 tests in 8 fixtures.
+  zero failures. The suite currently has 125 tests in 14 fixtures.
 
 ## Harness notes
 
