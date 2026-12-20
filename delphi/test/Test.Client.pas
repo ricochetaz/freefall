@@ -30,6 +30,8 @@ type
     [Test]
     procedure StartTimesOutWithoutBrain;
     [Test]
+    procedure SendTextPostsInputTextAppend;
+    [Test]
     procedure CommandsRunAndResultsGoOut;
     [Test]
     procedure ConfirmDefaultDenies;
@@ -225,6 +227,34 @@ begin
     Assert.IsFalse(C.Start(1000, Err));
     Assert.IsTrue(Err = 'no session.created from the brain');
     Assert.IsFalse(C.HasSession);
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.SendTextPostsInputTextAppend;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Json, Err, S: string;
+  Env: TFFEnvelope;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Assert.IsTrue(C.SendText('hello from the test', Err), Err);
+    Assert.IsTrue(Err = '', 'no error on success');
+
+    { The client posted input.text.append carrying the text. }
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'input.text.append', 'event name');
+      Assert.IsTrue(FFReadString(Env.Data, 'text', S)
+        and (S = 'hello from the test'), 'text carried');
+    finally
+      Env.Free;
+    end;
   finally
     C.Free;
   end;

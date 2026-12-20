@@ -1258,6 +1258,25 @@ begin
   Exit(True);
 end;
 
+{ Read one binary frame off the brain side of the pair. }
+function BrainRecvBinary(AB: IFFTransport; out ABytes: Integer;
+  out AErr: string): Boolean;
+var
+  Msg: TFFIncoming;
+  Res: TFFRecvResult;
+begin
+  ABytes := 0;
+  Res := AB.Recv(0, Msg, AErr);
+  if (Res <> rrIncoming) or (Msg.Kind <> ikBinary) then
+  begin
+    if AErr = '' then
+      AErr := 'expected a binary frame from the client';
+    Exit(False);
+  end;
+  ABytes := Length(Msg.Bytes);
+  Exit(True);
+end;
+
 procedure CmdLoop;
 var
   Local, Brain: IFFTransport;
@@ -1274,6 +1293,7 @@ var
   Unchanged, Truncated: Boolean;
   Data, Cmd, Elem: TJSONObject;
   Arr: TJSONArray;
+  Bytes: Integer;
   ErrType, Err, Text: string;
 
   { Parse one results frame the client sent and print it the demo way. }
@@ -1290,6 +1310,44 @@ var
         PrintResults(Results)
       else
         Show('   results payload failed schema');
+    finally
+      Env.Free;
+    end;
+  end;
+
+  { Parse the frame metadata and print its geometry. }
+  procedure DumpFrameMeta(const AText: string);
+  var
+    Env: TFFEnvelope;
+    Sq, W, H: Double;
+  begin
+    Env := TFFEnvelope.Parse(AText);
+    try
+      FFReadNumber(Env.Data, 'seq', Sq);
+      FFReadNumber(Env.Data, 'width', W);
+      FFReadNumber(Env.Data, 'height', H);
+      Show('   frame meta: seq=' + IntToStr(Round(Sq)) + ', size=' +
+        IntToStr(Round(W)) + 'x' + IntToStr(Round(H)));
+    finally
+      Env.Free;
+    end;
+  end;
+
+  { Parse the element table frame and print what it carries. }
+  procedure DumpAxElements(const AText: string);
+  var
+    Env: TFFEnvelope;
+    Tbl: string;
+    Arr: TJSONArray;
+  begin
+    Env := TFFEnvelope.Parse(AText);
+    try
+      if FFReadString(Env.Data, 'table', Tbl) then
+        Show('   elements: table=' + Tbl);
+      if FFReadArray(Env.Data, 'elements', Arr) then
+        Show('   elements: ' + IntToStr(Arr.Count) + ' rows')
+      else
+        Show('   elements: unchanged frame');
     finally
       Env.Free;
     end;
@@ -1414,6 +1472,31 @@ begin
     else
       Show('   no results frame: ' + Err);
 
+    { Capture wiring: one end-to-end frame over the fake screen - the binary
+      payload, the frame metadata and, since the session is bound, the
+      ax.elements table (session::capture_once). }
+    Show('-- capture: CaptureOnce end to end');
+    if not Client.CaptureOnce(Err) then
+    begin
+      Show('   capture failed: ' + Err);
+      Exit;
+    end;
+    if BrainRecvBinary(Brain, Bytes, Err) then
+      Show('   binary frame: ' + IntToStr(Bytes) + ' bytes')
+    else
+    begin
+      Show('   no binary frame: ' + Err);
+      Exit;
+    end;
+    if BrainRecvText(Brain, Text, Err) then
+      DumpFrameMeta(Text)
+    else
+      Show('   no frame meta: ' + Err);
+    if BrainRecvText(Brain, Text, Err) then
+      DumpAxElements(Text)
+    else
+      Show('   no element table: ' + Err);
+
     { An idle pump: nothing arrives, the empty drain sends nothing. }
     if Client.Pump(5, ErrType, Err) then
     begin
@@ -1425,7 +1508,7 @@ begin
     else
       Show('-- idle pump failed: ' + Err);
 
-    Show('loop complete: start/pump/drain/send all green');
+    Show('loop complete: start/drain/capture/pump/send all green');
   finally
     Client.Free;
   end;

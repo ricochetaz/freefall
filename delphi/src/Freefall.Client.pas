@@ -24,6 +24,7 @@ const
     whatever Freefall.Protocol.Schema knows; these are the session's own. }
   FFEventSessionCreate = 'session.create';
   FFEventSessionCreated = 'session.created';
+  FFEventInputTextAppend = 'input.text.append';
   FFEventCommands = 'computer.commands';
   FFEventCommandResults = 'computer.command.results';
   FFEventInputNack = 'computer.input.nack';
@@ -103,6 +104,10 @@ type
     { Queue one user-input event for the next drain (the Win hooks feed
       these; tests inject them directly). }
     procedure InjectUserEvent(const AEvent: TFFUserEvent);
+
+    { Mirrors session.rs send_text: posts input.text.append carrying the
+      given text. False plus AErr only on a schema or transport failure. }
+    function SendText(const AText: string; out AErr: string): Boolean;
 
     { Grab one frame and send it with its metadata (session::capture_once):
       refresh the layout, plan, grab, guard, bump seq, send the binary, the
@@ -318,6 +323,17 @@ begin
   Data := TJSONObject.Create;
   FFWriteClientState(Data, State);
   Result := SendFrame(FFEventClientState, Data, AErr);
+end;
+
+{ session::send_text: the text goes to the brain as input.text.append. }
+function TFFClient.SendText(const AText: string; out AErr: string): Boolean;
+var
+  Data: TJSONObject;
+begin
+  AErr := '';
+  Data := TJSONObject.Create;
+  FFWriteString(Data, 'text', AText);
+  Result := SendFrame(FFEventInputTextAppend, Data, AErr);
 end;
 
 { session::capture_once: one frame end to end - layout refresh, plan, grab,
