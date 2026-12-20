@@ -57,6 +57,12 @@ type
     procedure CaptureOnceGuardStopsOnAForeignFrame;
     [Test]
     procedure CaptureOnceBoundPublishesTheElementTable;
+    [Test]
+    procedure SendStateCarriesHeldPointerAndFrontmostForTheBoundTarget;
+    [Test]
+    procedure SendStateSilencesFrontmostWhenTargetIsNotFrontmost;
+    [Test]
+    procedure SendStateOmitsDriveConsentOutsideDriveMode;
   end;
 
 implementation
@@ -69,7 +75,7 @@ var
 procedure MakeClient(out AClient: TFFClient; out AB: IFFTransport;
   out AFab: TFFFakeBackends; AMode: TFFMode; AConfirm: TFFConfirmPolicy;
   const ABoundName: string = ''; AHasTarget: Boolean = False;
-  ADisplay: Cardinal = 1);
+  ADisplay: Cardinal = 1; AConsent: Boolean = False);
 var
   A: IFFTransport;
   Cfg: TFFClientConfig;
@@ -84,7 +90,7 @@ begin
   Cfg.Platform := 'windows';
   Cfg.ClientName := '';
   Cfg.BoundName := ABoundName;
-  Cfg.DriveConsent := False;
+  Cfg.DriveConsent := AConsent;
   Cfg.Display := ADisplay;
   AClient := TFFClient.Create(A, AFab.Backends, Cfg);
 end;
@@ -1067,6 +1073,128 @@ begin
         'no element payload on the unchanged resend');
       Assert.IsFalse(FFReadBool(Env.Data, 'truncated', Present),
         'no truncation flag');
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.SendStateCarriesHeldPointerAndFrontmostForTheBoundTarget;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  State: TFFClientState;
+  Binding: TFFTargetBinding;
+  Held: TFFStringArray;
+begin
+  MakeClient(C, B, Fab, fmDrive, cpDeny, 'demo app', True, 1, True);
+  try
+    Binding.Pid := 4242;
+    Binding.StartTime := 777;
+    C.Runner.Bind(Binding, 'demo app');
+
+    SetLength(Held, 2);
+    Held[0] := 'Shift';
+    Held[1] := 'Control';
+    Assert.IsTrue(C.SendState(Held, 600, 400, True, Binding, Err), Err);
+    Assert.IsTrue(Err = '');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'client.state', 'event name');
+      Assert.IsTrue(FFReadClientState(Env.Data, State), 'payload parses');
+      Assert.IsTrue(Length(State.Held) = 2, 'two held keys');
+      Assert.IsTrue(State.Held[0] = 'Shift', 'held 0');
+      Assert.IsTrue(State.Held[1] = 'Control', 'held 1');
+      Assert.IsTrue(State.HasPointer, 'pointer present');
+      Assert.IsTrue(State.PointerX = 600, 'pointer x');
+      Assert.IsTrue(State.PointerY = 400, 'pointer y');
+      Assert.IsTrue(State.HasFrontmostApp and (State.FrontmostApp = 'demo app'),
+        'the bound target, when frontmost, names itself');
+      Assert.IsTrue(State.HasDriveConsent and State.DriveConsent,
+        'drive consent rides in Drive mode');
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.SendStateSilencesFrontmostWhenTargetIsNotFrontmost;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  State: TFFClientState;
+  Binding: TFFTargetBinding;
+  Other: TFFTargetBinding;
+  Held: TFFStringArray;
+begin
+  MakeClient(C, B, Fab, fmDrive, cpDeny, 'demo app', True, 1, True);
+  try
+    Binding.Pid := 4242;
+    Binding.StartTime := 777;
+    C.Runner.Bind(Binding, 'demo app');
+
+    { A different instance is frontmost: its name never leaves the client. }
+    Other.Pid := 9999;
+    Other.StartTime := 1;
+    Assert.IsTrue(C.SendState(Held, 600, 400, True, Other, Err), Err);
+    Assert.IsTrue(Err = '');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(FFReadClientState(Env.Data, State), 'payload parses');
+      Assert.IsFalse(State.HasFrontmostApp, 'no frontmost name for another app');
+      Assert.IsTrue(State.HasPointer, 'pointer still present');
+      Assert.IsTrue(Length(State.Held) = 0, 'no held keys');
+      Assert.IsTrue(State.HasDriveConsent, 'drive consent rides in Drive mode');
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.SendStateOmitsDriveConsentOutsideDriveMode;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  State: TFFClientState;
+  Binding: TFFTargetBinding;
+  Held: TFFStringArray;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, 'demo app', True, 1, True);
+  try
+    Binding.Pid := 4242;
+    Binding.StartTime := 777;
+    C.Runner.Bind(Binding, 'demo app');
+
+    Assert.IsTrue(C.SendState(Held, 10, 20, False, Default(TFFTargetBinding),
+      Err), Err);
+    Assert.IsTrue(Err = '');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(FFReadClientState(Env.Data, State), 'payload parses');
+      Assert.IsFalse(State.HasDriveConsent, 'no drive consent outside Drive mode');
+      Assert.IsFalse(State.HasFrontmostApp, 'no frontmost named');
+      Assert.IsTrue(State.HasPointer, 'pointer present');
     finally
       Env.Free;
     end;

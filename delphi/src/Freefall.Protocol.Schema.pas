@@ -293,7 +293,7 @@ begin
     ArrField('held', True),
     StringField('frontmost_app', False, True),
     StringField('frontmost_bundle', False, True, 255),
-    ObjField('pointer', False, False, 'Pointer'),
+    ObjField('pointer', True, False, 'Pointer'),
     BoolField('drive_consent'),
     ObjField('ax_focus', False, False, 'AxFocus'),
     StringField('frames_held', False, False, 200),

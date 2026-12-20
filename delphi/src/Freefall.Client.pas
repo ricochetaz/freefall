@@ -31,6 +31,7 @@ const
   FFEventAxResult = 'ax.result';
   FFEventFrameMeta = 'media.frame.meta';
   FFEventAxElements = 'ax.elements';
+  FFEventClientState = 'client.state';
 
 type
   { One client's startup settings. BoundName '' means full-screen (no bound
@@ -113,6 +114,17 @@ type
       latched, or the plan refuses the target. AErr only carries transport,
       grab and serialization failures. }
     function CaptureOnce(out AErr: string): Boolean;
+
+    { Mirrors session.rs send_state: a client.state frame naming the held keys,
+      the pointer position, and the frontmost app (the bound target's name, only
+      when that exact instance is frontmost; another app's name is never sent).
+      drive_consent rides only in Drive mode. The caller (the Win hooks at the
+      emission point, or a test) supplies the held keys and pointer; this method
+      does not decide when to send. False plus AErr only on a schema or transport
+      failure. }
+    function SendState(const AHeld: TFFStringArray; APointerX, APointerY: Double;
+      AHasFrontmost: Boolean; const AFrontmost: TFFTargetBinding;
+      out AErr: string): Boolean;
 
     property Session: string read FSession;
     property HasSession: Boolean read FHasSession;
@@ -279,6 +291,38 @@ begin
   Data := TJSONObject.Create;
   FFWriteAxElements(Data, AMsg);
   Result := SendFrame(FFEventAxElements, Data, AErr);
+end;
+
+function TFFClient.SendState(const AHeld: TFFStringArray; APointerX,
+  APointerY: Double; AHasFrontmost: Boolean; const AFrontmost: TFFTargetBinding;
+  out AErr: string): Boolean;
+var
+  Data: TJSONObject;
+  State: TFFClientState;
+  WireName: string;
+  I: Integer;
+begin
+  State := Default(TFFClientState);
+  SetLength(State.Held, Length(AHeld));
+  for I := 0 to High(AHeld) do
+    State.Held[I] := AHeld[I];
+  State.HasPointer := True;
+  State.PointerX := APointerX;
+  State.PointerY := APointerY;
+  if FFFrontmostForWire(AHasFrontmost, AFrontmost, FRunner.HasBound,
+      FRunner.Bound, FRunner.TargetName, WireName) then
+  begin
+    State.HasFrontmostApp := True;
+    State.FrontmostApp := WireName;
+  end;
+  if FCfg.Mode = fmDrive then
+  begin
+    State.HasDriveConsent := True;
+    State.DriveConsent := FCfg.DriveConsent;
+  end;
+  Data := TJSONObject.Create;
+  FFWriteClientState(Data, State);
+  Result := SendFrame(FFEventClientState, Data, AErr);
 end;
 
 { session::capture_once: one frame end to end - layout refresh, plan, grab,
