@@ -1,15 +1,19 @@
 ﻿unit Freefall.Backend.Win.Capture;
 
-{ The real IFFCapture for Windows. Full-screen Grab reads the monitor's
-  rectangle straight off the virtual desktop (GetDC(0) + BitBlt), so every
-  attached monitor works without extra plumbing. The planned upgrade is
-  DXGI desktop duplication (IDXGIOutput1::DuplicateOutput, change gating,
-  2-5 fps); it keeps this IFFCapture surface, so nothing above notices.
-  Plan semantics mirror Freefall.Backend.Fakes: HasKeep blacks out
-  everything outside the keep rects (global coordinates), Region crops to
-  a sub-rectangle (global coordinates, all-zero means the whole monitor).
-  Frames go through Freefall.Images: downscale to <= 1920 wide, JPEG
-  quality band 70-80. Private-mode compositing lives in
+{ The real IFFCapture for Windows. Full-screen Grab primarily uses DXGI
+  desktop duplication (IDXGIOutput1::DuplicateOutput): the desktop is copied
+  into a staging texture, read back as BGRA, and handed to the same finisher
+  as the GDI path. Duplication state (D3D11 device + context + duplication +
+  staging texture) is cached in the capture object and rebuilt lazily when
+  the target display changes or the device dies; several consecutive failed
+  acquisitions tear it down and park the DXGI path briefly. When duplication
+  is unavailable (no WDDM desktop, RDP, protected content, ...) Grab falls
+  back to the GDI route (GetDC(0) + BitBlt), so a frame always comes back on
+  a working display. Plan semantics mirror Freefall.Backend.Fakes: HasKeep
+  blacks out everything outside the keep rects (global coordinates), Region
+  crops to a sub-rectangle (global coordinates, all-zero means the whole
+  monitor). Frames go through Freefall.Images: downscale to <= 1920 wide,
+  JPEG quality band 70-80. Private-mode compositing lives in
   Freefall.Backend.Win.Capture.Window and joins Grab when target bindings
   land (stage 3). StartTime on Windows entries stays 0 - the process-probe
   stage pins it. }
@@ -17,12 +21,38 @@
 interface
 
 uses
-  System.SysUtils, System.Math, Winapi.Windows, Freefall.Backend,
-  Freefall.Privacy, Freefall.Protocol.Types, Freefall.Images,
-  Freefall.Backend.Win.Display, Freefall.Backend.Win.WindowList;
+  System.SysUtils, System.Math, Winapi.Windows, Winapi.DXGI,
+  Winapi.DXGI1_2, Winapi.D3D11, Winapi.D3DCommon, Winapi.DxgiFormat,
+  Freefall.Backend, Freefall.Privacy, Freefall.Protocol.Types,
+  Freefall.Images, Freefall.Backend.Win.Display,
+  Freefall.Backend.Win.WindowList;
 
 type
   TFFWinCapture = class(TInterfacedObject, IFFCapture)
+  private
+    { Cached desktop-duplication state. FDup is rebuilt lazily; all handles
+      are interface-referenced COM objects, freed by nilling the fields. }
+    FDup: IDXGIOutputDuplication;
+    FDevice: ID3D11Device;
+    FContext: ID3D11DeviceContext;
+    FStaging: ID3D11Texture2D;
+    FStagingW, FStagingH: Cardinal;
+    FIndex: Cardinal;        { display FDup was opened for; valid while FDup <> nil }
+    FFails: Integer;         { consecutive failed acquisitions/grabs }
+    FCooldown: Integer;      { Grabs that skip the DXGI path after a give-up }
+    procedure ResetDuplication;
+    function EnsureDuplication(ADisplay: Cardinal): Boolean;
+    function EnsureStaging(AWidth, AHeight: Cardinal): Boolean;
+    function ReadDesktop(const AResource: IDXGIResource; AOriginX, AOriginY,
+      AW, AH: Integer; var ABitmap: TFFBitmap): Boolean;
+    function GrabDup(ADisplay: Cardinal; const ADispRect, ACropRect: TRect;
+      const APlan: TFFCapturePlan; out AFrame: TFFFrame;
+      out AErr: string): Boolean;
+    function GrabDesk(const ACropRect: TRect; const APlan: TFFCapturePlan;
+      out AFrame: TFFFrame; out AErr: string): Boolean;
+    function Finish(const ABitmap: TFFBitmap; AOriginX, AOriginY: Integer;
+      const APlan: TFFCapturePlan; out AFrame: TFFFrame;
+      out AErr: string): Boolean;
   public
     procedure Refresh;
     function Displays: TArray<TFFDisplayInfo>;
@@ -36,9 +66,21 @@ function FFMakeWinCapture: IFFCapture;
 
 implementation
 
+const
+  { Per-acquisition wait; a Grab retries this many times before enough
+    waiting gives up on duplication and takes the GDI route. }
+  FF_DUP_TIMEOUT_MS = 150;
+  FF_DUP_ATTEMPTS = 3;
+  { After this many failed acquisitions the duplication is torn down and
+    the DXGI path is parked for the next this-many Grabs. }
+  FF_DUP_GIVEUP = 3;
+  FF_DUP_COOLDOWN = 5;
+
 procedure TFFWinCapture.Refresh;
 begin
-  { Displays re-read the monitors live on every call; nothing to reset. }
+  { Displays re-read the monitors live on every call; the duplication handle
+    is revalidated on demand - a dropped display surfaces as a device error
+    and the next Grab rebuilds from scratch. }
 end;
 
 function TFFWinCapture.Displays: TArray<TFFDisplayInfo>;
@@ -102,23 +144,359 @@ begin
   end;
 end;
 
+procedure TFFWinCapture.ResetDuplication;
+begin
+  FDup := nil;
+  FStaging := nil;
+  FStagingW := 0;
+  FStagingH := 0;
+  FContext := nil;
+  FDevice := nil;
+end;
+
+function TFFWinCapture.EnsureDuplication(ADisplay: Cardinal): Boolean;
+var
+  Factory: IDXGIFactory1;
+  Adapter: IDXGIAdapter;
+  Output: IDXGIOutput;
+  Output1: IDXGIOutput1;
+  Desc: TDXGIOutputDesc;
+  Rects: TArray<TRect>;
+  Names: TArray<string>;
+  Count, A, O: Integer;
+  Found: Boolean;
+  Levels: array[0..2] of D3D_FEATURE_LEVEL;
+  FL: D3D_FEATURE_LEVEL;
+  HR: HResult;
+begin
+  Result := (FDup <> nil) and (FIndex = ADisplay);
+  if Result then
+    Exit;
+  ResetDuplication;
+
+  Count := FFEnumerateDisplays(Rects, Names);
+  if (Count <= 0) or (Integer(ADisplay) >= Count) then
+    Exit;
+
+  HR := CreateDXGIFactory1(IID_IDXGIFactory1, Factory);
+  if HR <> S_OK then
+    Exit;
+
+  { Walk adapters and their outputs looking for the one whose desktop
+    coordinates cover this display (physical pixels). }
+  Found := False;
+  A := 0;
+  repeat
+    HR := Factory.EnumAdapters(A, Adapter);
+    if HR <> S_OK then
+      Break;
+    Inc(A);
+    O := 0;
+    repeat
+      HR := Adapter.EnumOutputs(O, Output);
+      if HR <> S_OK then
+        Break;
+      Inc(O);
+      if Output.GetDesc(Desc) = S_OK then
+        if (Desc.DesktopCoordinates.Left = Rects[ADisplay].Left) and
+           (Desc.DesktopCoordinates.Top = Rects[ADisplay].Top) and
+           (Desc.DesktopCoordinates.Right = Rects[ADisplay].Right) and
+           (Desc.DesktopCoordinates.Bottom = Rects[ADisplay].Bottom) then
+        begin
+          Found := True;
+          Break;
+        end;
+    until Found;
+  until Found;
+  if not Found then
+    Exit;
+
+  Levels[0] := D3D_FEATURE_LEVEL_11_0;
+  Levels[1] := D3D_FEATURE_LEVEL_10_1;
+  Levels[2] := D3D_FEATURE_LEVEL_10_0;
+  HR := D3D11CreateDevice(Adapter, D3D_DRIVER_TYPE_HARDWARE, 0,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, @Levels, Length(Levels),
+    D3D11_SDK_VERSION, FDevice, FL, FContext);
+  if (HR <> S_OK) or (FDevice = nil) or (FContext = nil) then
+  begin
+    ResetDuplication;
+    Exit;
+  end;
+
+  if Output.QueryInterface(IID_IDXGIOutput1, Output1) <> S_OK then
+  begin
+    ResetDuplication;
+    Exit;
+  end;
+  if Output1.DuplicateOutput(FDevice, FDup) <> S_OK then
+  begin
+    ResetDuplication;
+    Exit;
+  end;
+  FIndex := ADisplay;
+  Result := True;
+end;
+
+function TFFWinCapture.EnsureStaging(AWidth, AHeight: Cardinal): Boolean;
+var
+  Desc: D3D11_TEXTURE2D_DESC;
+begin
+  Result := (FStaging <> nil) and (FStagingW = AWidth) and (FStagingH = AHeight);
+  if Result then
+    Exit;
+  FStaging := nil;
+  FillChar(Desc, SizeOf(Desc), 0);
+  Desc.Width := AWidth;
+  Desc.Height := AHeight;
+  Desc.MipLevels := 1;
+  Desc.ArraySize := 1;
+  Desc.Format := DXGI_FORMAT_B8G8R8A8_UNORM;
+  Desc.SampleDesc.Count := 1;
+  Desc.SampleDesc.Quality := 0;
+  Desc.MiscFlags := 0;
+  Desc.Usage := D3D11_USAGE_STAGING;
+  Desc.BindFlags := 0;
+  Desc.CPUAccessFlags := D3D11_MAP_READ;
+  Result := S_OK = FDevice.CreateTexture2D(Desc, nil, FStaging);
+  if Result then
+  begin
+    FStagingW := AWidth;
+    FStagingH := AHeight;
+  end
+  else
+    FStaging := nil;
+end;
+
+function TFFWinCapture.ReadDesktop(const AResource: IDXGIResource;
+  AOriginX, AOriginY, AW, AH: Integer; var ABitmap: TFFBitmap): Boolean;
+var
+  Texture: ID3D11Texture2D;
+  TexDesc: D3D11_TEXTURE2D_DESC;
+  Mapped: D3D11_MAPPED_SUBRESOURCE;
+  Src: PByte;
+  Y: Integer;
+  HR: HResult;
+begin
+  Result := False;
+  ABitmap := Default(TFFBitmap);
+  if not FFMakeBitmap(AW, AH, ABitmap) then
+    Exit;
+  HR := AResource.QueryInterface(IID_ID3D11Texture2D, Texture);
+  if HR <> S_OK then
+    Exit;
+  Texture.GetDesc(TexDesc);
+  if (Cardinal(TexDesc.Width) < Cardinal(AOriginX + AW)) or
+     (Cardinal(TexDesc.Height) < Cardinal(AOriginY + AH)) then
+    Exit;
+  if not EnsureStaging(TexDesc.Width, TexDesc.Height) then
+    Exit;
+  FContext.CopyResource(FStaging, Texture);
+  HR := FContext.Map(FStaging, 0, D3D11_MAP_READ, 0, Mapped);
+  if HR <> S_OK then
+    Exit;
+  try
+    Src := PByte(Mapped.pData);
+    for Y := 0 to AH - 1 do
+      Move(Src[(AOriginY + Y) * Integer(Mapped.RowPitch) + AOriginX * 4],
+        ABitmap.Pix[Y * AW * 4], AW * 4);
+  finally
+    FContext.Unmap(FStaging, 0);
+  end;
+  Result := True;
+end;
+
+function TFFWinCapture.GrabDup(ADisplay: Cardinal; const ADispRect,
+  ACropRect: TRect; const APlan: TFFCapturePlan; out AFrame: TFFFrame;
+  out AErr: string): Boolean;
+var
+  Info: TDXGIOutduplFrameInfo;
+  Resource: IDXGIResource;
+  Bitmap: TFFBitmap;
+  Attempt: Integer;
+  HR: HResult;
+begin
+  Result := False;
+  AErr := '';
+  if not EnsureDuplication(ADisplay) then
+  begin
+    Inc(FFails);
+    if FFails >= FF_DUP_GIVEUP then
+    begin
+      ResetDuplication;
+      FFails := 0;
+      FCooldown := FF_DUP_COOLDOWN;
+    end;
+    Exit;
+  end;
+
+  for Attempt := 1 to FF_DUP_ATTEMPTS do
+  begin
+    Resource := nil;
+    HR := FDup.AcquireNextFrame(FF_DUP_TIMEOUT_MS, Info, Resource);
+    if (HR = S_OK) and (Resource <> nil) then
+      try
+        if ReadDesktop(Resource, ACropRect.Left - ADispRect.Left,
+            ACropRect.Top - ADispRect.Top, ACropRect.Right - ACropRect.Left,
+            ACropRect.Bottom - ACropRect.Top, Bitmap) then
+        begin
+          FFails := 0;
+          Result := Finish(Bitmap, ACropRect.Left, ACropRect.Top, APlan,
+            AFrame, AErr);
+          Break;
+        end;
+      finally
+        FDup.ReleaseFrame;
+        Resource := nil;
+      end;
+  end;
+
+  if not Result then
+  begin
+    Inc(FFails);
+    if FFails >= FF_DUP_GIVEUP then
+    begin
+      ResetDuplication;
+      FFails := 0;
+      FCooldown := FF_DUP_COOLDOWN;
+    end;
+  end;
+end;
+
+function TFFWinCapture.GrabDesk(const ACropRect: TRect;
+  const APlan: TFFCapturePlan; out AFrame: TFFFrame; out AErr: string): Boolean;
+var
+  ScreenDC, MemDC: HDC;
+  DIB: HBITMAP;
+  OldBmp: HGDIOBJ;
+  Info: TBitmapInfo;
+  PV: Pointer;
+  Bitmap: TFFBitmap;
+begin
+  Result := False;
+  AErr := '';
+  AFrame := Default(TFFFrame);
+
+  ScreenDC := GetDC(0);
+  DIB := 0;
+  PV := nil;
+  try
+    FillChar(Info, SizeOf(Info), 0);
+    Info.bmiHeader.biSize := SizeOf(Info.bmiHeader);
+    Info.bmiHeader.biWidth := ACropRect.Right - ACropRect.Left;
+    Info.bmiHeader.biHeight := -(ACropRect.Bottom - ACropRect.Top); { top-down }
+    Info.bmiHeader.biPlanes := 1;
+    Info.bmiHeader.biBitCount := 32;
+    DIB := CreateDIBSection(ScreenDC, Info, DIB_RGB_COLORS, PV, 0, 0);
+    if (DIB = 0) or (PV = nil) then
+    begin
+      AErr := 'CreateDIBSection failed';
+      Exit;
+    end;
+    MemDC := CreateCompatibleDC(0);
+    if MemDC = 0 then
+    begin
+      AErr := 'CreateCompatibleDC failed';
+      Exit;
+    end;
+    OldBmp := SelectObject(MemDC, DIB);
+    try
+      if not BitBlt(MemDC, 0, 0, ACropRect.Right - ACropRect.Left,
+          ACropRect.Bottom - ACropRect.Top, ScreenDC, ACropRect.Left,
+          ACropRect.Top, SRCCOPY) then
+      begin
+        AErr := 'BitBlt failed';
+        Exit;
+      end;
+    finally
+      SelectObject(MemDC, OldBmp);
+      DeleteDC(MemDC);
+    end;
+    if not FFMakeBitmap(ACropRect.Right - ACropRect.Left,
+        ACropRect.Bottom - ACropRect.Top, Bitmap) then
+    begin
+      AErr := 'bitmap allocation failed';
+      Exit;
+    end;
+    Move(PV^, Bitmap.Pix[0], Length(Bitmap.Pix));
+  finally
+    if DIB <> 0 then
+      DeleteObject(DIB);
+    ReleaseDC(0, ScreenDC);
+  end;
+  Result := Finish(Bitmap, ACropRect.Left, ACropRect.Top, APlan, AFrame, AErr);
+end;
+
+function TFFWinCapture.Finish(const ABitmap: TFFBitmap; AOriginX,
+  AOriginY: Integer; const APlan: TFFCapturePlan; out AFrame: TFFFrame;
+  out AErr: string): Boolean;
+var
+  CX, CY, K, KX0, KY0, KX1, KY1: Integer;
+  GX, GY: Integer;
+  Cover: Boolean;
+  FW, FH: Cardinal;
+begin
+  Result := False;
+  AErr := '';
+
+  { Keep-mask: black out everything outside the keep rects (global px).
+    Per-pixel scan; the keep list is tiny, this is not a hot path. }
+  if APlan.HasKeep and (Length(APlan.Keep) > 0) then
+    for CY := 0 to ABitmap.Height - 1 do
+      for CX := 0 to ABitmap.Width - 1 do
+      begin
+        GX := AOriginX + CX;
+        GY := AOriginY + CY;
+        Cover := False;
+        for K := 0 to High(APlan.Keep) do
+        begin
+          KX0 := Round(APlan.Keep[K][0]);
+          KY0 := Round(APlan.Keep[K][1]);
+          KX1 := KX0 + Round(APlan.Keep[K][2]);
+          KY1 := KY0 + Round(APlan.Keep[K][3]);
+          if (GX >= KX0) and (GX < KX1) and (GY >= KY0) and (GY < KY1) then
+          begin
+            Cover := True;
+            Break;
+          end;
+        end;
+        if not Cover then
+        begin
+          K := (CY * ABitmap.Width + CX) * 4;
+          ABitmap.Pix[K] := 0;
+          ABitmap.Pix[K + 1] := 0;
+          ABitmap.Pix[K + 2] := 0;
+          ABitmap.Pix[K + 3] := 0;
+        end;
+      end;
+
+  { Encode. FFEncodeJpeg downscales to <= 1920 wide itself; the frame
+    meta must state the post-downscale geometry. }
+  if not FFEncodeJpeg(ABitmap, 0, AFrame.Jpeg) then
+  begin
+    AErr := 'jpeg encode failed';
+    Exit;
+  end;
+  FW := Cardinal(ABitmap.Width);
+  FH := Cardinal(ABitmap.Height);
+  if FW > FF_MAX_WIRE_WIDTH then
+  begin
+    FH := (FH * FF_MAX_WIRE_WIDTH) div FW;
+    FW := FF_MAX_WIRE_WIDTH;
+  end;
+  AFrame.Width := FW;
+  AFrame.Height := FH;
+  AFrame.HasOwner := False;
+  Result := True;
+end;
+
 function TFFWinCapture.Grab(ADisplay: Cardinal; const APlan: TFFCapturePlan;
   out AFrame: TFFFrame; out AErr: string): Boolean;
 var
   Rects: TArray<TRect>;
   Names: TArray<string>;
   Index, Count: Integer;
-  DL, DT, DR, DB, BL, BT, BR, BB: Integer;
-  GX0, GY0, GX1, GY1: Integer;
-  ScreenDC, MemDC: HDC;
-  OldBmp: HGDIOBJ;
-  DIB: HBITMAP;
-  Info: TBitmapInfo;
-  PV: Pointer;
-  Bitmap: TFFBitmap;
-  CX, CY, K, KX0, KY0, KX1, KY1: Integer;
-  Cover: Boolean;
-  FW, FH: Cardinal;
+  DispRect, CropRect: TRect;
+  CL, CT, CR, CB: Integer;
 begin
   Result := False;
   AErr := '';
@@ -132,127 +510,34 @@ begin
       IntToStr(Count) + ' attached)';
     Exit;
   end;
-
-  { Monitor rect, physical pixels. }
-  DL := Rects[Index].Left;
-  DT := Rects[Index].Top;
-  DR := Rects[Index].Right;
-  DB := Rects[Index].Bottom;
-  BL := DL;
-  BT := DT;
-  BR := DR;
-  BB := DB;
+  DispRect := Rects[Index];
 
   { Region crop (global coordinates). All-zero Region means "the monitor". }
+  CropRect := DispRect;
   if (APlan.Region[2] > 0) and (APlan.Region[3] > 0) then
   begin
-    GX0 := Round(APlan.Region[0]);
-    GY0 := Round(APlan.Region[1]);
-    GX1 := GX0 + Round(APlan.Region[2]);
-    GY1 := GY0 + Round(APlan.Region[3]);
-    BL := Max(GX0, DL);
-    BT := Max(GY0, DT);
-    BR := Min(GX1, DR);
-    BB := Min(GY1, DB);
-    if (BR <= BL) or (BB <= BT) then
+    CL := Max(Round(APlan.Region[0]), DispRect.Left);
+    CT := Max(Round(APlan.Region[1]), DispRect.Top);
+    CR := Min(Round(APlan.Region[0]) + Round(APlan.Region[2]), DispRect.Right);
+    CB := Min(Round(APlan.Region[1]) + Round(APlan.Region[3]), DispRect.Bottom);
+    if (CR <= CL) or (CB <= CT) then
     begin
       AErr := 'region lies outside the display';
       Exit;
     end;
+    CropRect.Left := CL;
+    CropRect.Top := CT;
+    CropRect.Right := CR;
+    CropRect.Bottom := CB;
   end;
 
-  { Grab the cropped rectangle straight off the virtual desktop. }
-  ScreenDC := GetDC(0);
-  DIB := 0;
-  PV := nil;
-  try
-    FillChar(Info, SizeOf(Info), 0);
-    Info.bmiHeader.biSize := SizeOf(Info.bmiHeader);
-    Info.bmiHeader.biWidth := BR - BL;
-    Info.bmiHeader.biHeight := -(BB - BT); { top-down }
-    Info.bmiHeader.biPlanes := 1;
-    Info.bmiHeader.biBitCount := 32;
-    DIB := CreateDIBSection(ScreenDC, Info, DIB_RGB_COLORS, PV, 0, 0);
-    if (DIB = 0) or (PV = nil) then
-    begin
-      AErr := 'CreateDIBSection failed';
-      Exit;
-    end;
-    MemDC := CreateCompatibleDC(0);
-    OldBmp := SelectObject(MemDC, DIB);
-    try
-      if not BitBlt(MemDC, 0, 0, BR - BL, BB - BT, ScreenDC, BL, BT, SRCCOPY) then
-      begin
-        AErr := 'BitBlt failed';
-        Exit;
-      end;
-    finally
-      SelectObject(MemDC, OldBmp);
-      DeleteDC(MemDC);
-    end;
-    if not FFMakeBitmap(BR - BL, BB - BT, Bitmap) then
-    begin
-      AErr := 'bitmap allocation failed';
-      Exit;
-    end;
-    Move(PV^, Bitmap.Pix[0], Length(Bitmap.Pix));
-  finally
-    if DIB <> 0 then
-      DeleteObject(DIB);
-    ReleaseDC(0, ScreenDC);
-  end;
-
-  { Keep-mask: black out everything outside the keep rects (global px).
-    Per-pixel scan; the keep list is tiny, this is not a hot path. }
-  if APlan.HasKeep and (Length(APlan.Keep) > 0) then
-  begin
-    for CY := 0 to Bitmap.Height - 1 do
-      for CX := 0 to Bitmap.Width - 1 do
-      begin
-        GX0 := BL + CX;
-        GY0 := BT + CY;
-        Cover := False;
-        for K := 0 to High(APlan.Keep) do
-        begin
-          KX0 := Round(APlan.Keep[K][0]);
-          KY0 := Round(APlan.Keep[K][1]);
-          KX1 := KX0 + Round(APlan.Keep[K][2]);
-          KY1 := KY0 + Round(APlan.Keep[K][3]);
-          if (GX0 >= KX0) and (GX0 < KX1) and (GY0 >= KY0) and (GY0 < KY1) then
-          begin
-            Cover := True;
-            Break;
-          end;
-        end;
-        if not Cover then
-        begin
-          K := (CY * Bitmap.Width + CX) * 4;
-          Bitmap.Pix[K] := 0;
-          Bitmap.Pix[K + 1] := 0;
-          Bitmap.Pix[K + 2] := 0;
-          Bitmap.Pix[K + 3] := 0;
-        end;
-      end;
-  end;
-
-  { Encode. FFEncodeJpeg downscales to <= 1920 wide itself; the frame
-    meta must state the post-downscale geometry. }
-  if not FFEncodeJpeg(Bitmap, 0, AFrame.Jpeg) then
-  begin
-    AErr := 'jpeg encode failed';
-    Exit;
-  end;
-  FW := Bitmap.Width;
-  FH := Bitmap.Height;
-  if FW > FF_MAX_WIRE_WIDTH then
-  begin
-    FH := (FH * FF_MAX_WIRE_WIDTH) div FW;
-    FW := FF_MAX_WIRE_WIDTH;
-  end;
-  AFrame.Width := FW;
-  AFrame.Height := FH;
-  AFrame.HasOwner := False;
-  Result := True;
+  { Prefer duplication; it stays cached, so steady-state captures cost one
+    GPU copy. Any failure here falls straight to the GDI route. }
+  if FCooldown > 0 then
+    Dec(FCooldown)
+  else if GrabDup(ADisplay, DispRect, CropRect, APlan, AFrame, AErr) then
+    Exit(True);
+  Result := GrabDesk(CropRect, APlan, AFrame, AErr);
 end;
 
 function FFMakeWinCapture: IFFCapture;
