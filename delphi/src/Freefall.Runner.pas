@@ -1,0 +1,601 @@
+﻿unit Freefall.Runner;
+
+{ The backend-driven session: the command pump clients/core/src/session.rs
+  runs between brain messages. It owns the frame-mapping queue and the
+  numbered element-table queue with the Rust caps (16 frames, 8 tables),
+  applies the safety gates and the element-path decisions from
+  Freefall.Session, and wires pointer lines into IFFInput.Post and element
+  lines into IFFAccessibility.Act. Everything runs against the backend
+  interfaces, so the fakes in Freefall.Backend.Fakes make it headless.
+  Mirrors session::run / session::run_element / session::send_table. }
+
+interface
+
+uses
+  System.SysUtils, System.Generics.Collections,
+  Freefall.Protocol.Types, Freefall.Protocol.Envelope,
+  Freefall.Lines, Freefall.Plan,
+  Freefall.Session, Freefall.Privacy, Freefall.Backend;
+
+const
+  FFKeepFrames = 16;
+  FFKeepTables = 8;
+
+type
+  { One frame mapping kept for later commands. }
+  TFFFrameEntry = record
+    Seq: Cardinal;
+    Mapping: TFFMapping;
+  end;
+
+  { One numbered element table kept for element lines. }
+  TFFTableEntry = record
+    Name: string;
+    Rows: TArray<TFFAxElement>;
+  end;
+
+  { Runs brain commands against the input and accessibility backends.
+    One instance per session; not thread-safe. }
+  TFFRunner = class
+  private
+    FInput: IFFInput;
+    FAx: IFFAccessibility;
+    FMode: TFFMode;
+    FDriveConsent: Boolean;
+    FPlatform: string;
+    FStopped: Boolean;
+    FBound: TFFTargetBinding;
+    FHasBound: Boolean;
+    FTargetName: string;
+    FFrames: TList<TFFFrameEntry>;
+    FTables: TList<TFFTableEntry>;
+    FLastRows: TArray<TFFAxElement>;
+    FLastFrame: TFFUInt2;
+    FHasLastTable: Boolean;
+    FTableSerial: Cardinal;
+    FRefusalCmd: string;
+    FRefusalHint: string;
+    function FindFrame(ASeq: Cardinal; out AMapping: TFFMapping): Boolean;
+    function FindTable(const AName: string;
+      out ARows: TArray<TFFAxElement>): Boolean;
+    procedure PushFrame(ASeq: Cardinal; const AMapping: TFFMapping);
+    procedure PushTable(const AName: string;
+      const ARows: TArray<TFFAxElement>);
+    { var, not out: RunCommand has already set ARes.CmdId/At before this call;
+      an out parameter would zero the fields RunElement leaves untouched. }
+    function RunElement(const ACmd: TFFWireCommand; AN: Cardinal;
+      const AText: string; AAction: TFFElementAction;
+      var ARes: TFFCommandResult): Boolean;
+  public
+    constructor Create(const AInput: IFFInput; const AAx: IFFAccessibility;
+      AMode: TFFMode; ADriveConsent: Boolean; const APlatform: string);
+    destructor Destroy; override;
+    property Mode: TFFMode read FMode;
+    property Stopped: Boolean read FStopped;
+    property HasBound: Boolean read FHasBound;
+    property Bound: TFFTargetBinding read FBound;
+    property TargetName: string read FTargetName;
+    { The background refusal recorded after a failed post (empty when none). }
+    property RefusalCmd: string read FRefusalCmd;
+    property RefusalHint: string read FRefusalHint;
+    { The user stopped the session: every later command is refused. }
+    procedure Stop;
+    { Bind the session to one app instance (Private scope). AName is the app
+      name open commands are checked against. }
+    procedure Bind(const ABinding: TFFTargetBinding; const AName: string);
+    { Record a frame mapping without an element table (fullscreen scope). }
+    procedure AddFrame(const ASeq: Cardinal; const AMapping: TFFMapping);
+    { Record a frame mapping and, when bound, read the element table for it:
+      the same elements and frame as the last table resend the last name with
+      AUnchanged, otherwise a new tN table is queued (cap FFKeepTables). }
+    function PublishFrame(ASeq: Cardinal; const ARegion: TFFRect4;
+      const ASize: TFFUInt2; const ARoots: TArray<TFFAxNode>;
+      out ATableName: string; out AElements: TArray<TFFAxElement>;
+      out AUnchanged: Boolean; out ATruncated: Boolean;
+      out AErr: string): Boolean;
+    { Run one brain command; ARes carries ok/error/observed exactly the way
+      computer.command.results reports it. ANow is the frame clock (at). }
+    procedure RunCommand(const ACmd: TFFWireCommand; ANow: Double;
+      out ARes: TFFCommandResult);
+  end;
+
+implementation
+
+function RowsEqual(const A, B: TArray<TFFAxElement>): Boolean;
+var
+  I: Integer;
+begin
+  if Length(A) <> Length(B) then
+    Exit(False);
+  for I := 0 to High(A) do
+  begin
+    if A[I].N <> B[I].N then
+      Exit(False);
+    if A[I].Role <> B[I].Role then
+      Exit(False);
+    if A[I].HasTitle <> B[I].HasTitle then
+      Exit(False);
+    if A[I].HasTitle and (A[I].Title <> B[I].Title) then
+      Exit(False);
+    if A[I].HasLabel <> B[I].HasLabel then
+      Exit(False);
+    if A[I].HasLabel and (A[I].LabelName <> B[I].LabelName) then
+      Exit(False);
+    if A[I].HasPlaceholder <> B[I].HasPlaceholder then
+      Exit(False);
+    if A[I].HasPlaceholder and (A[I].Placeholder <> B[I].Placeholder) then
+      Exit(False);
+    if A[I].HasId <> B[I].HasId then
+      Exit(False);
+    if A[I].HasId and (A[I].Id <> B[I].Id) then
+      Exit(False);
+    if A[I].HasValue <> B[I].HasValue then
+      Exit(False);
+    if A[I].HasValue and (A[I].Value <> B[I].Value) then
+      Exit(False);
+    if A[I].HasEnabled <> B[I].HasEnabled then
+      Exit(False);
+    if A[I].HasEnabled and (A[I].Enabled <> B[I].Enabled) then
+      Exit(False);
+    if (A[I].X <> B[I].X) or (A[I].Y <> B[I].Y) or
+       (A[I].W <> B[I].W) or (A[I].H <> B[I].H) then
+      Exit(False);
+  end;
+  Result := True;
+end;
+
+constructor TFFRunner.Create(const AInput: IFFInput;
+  const AAx: IFFAccessibility; AMode: TFFMode; ADriveConsent: Boolean;
+  const APlatform: string);
+begin
+  inherited Create;
+  FInput := AInput;
+  FAx := AAx;
+  FMode := AMode;
+  FDriveConsent := ADriveConsent;
+  FPlatform := APlatform;
+  FFrames := TList<TFFFrameEntry>.Create;
+  FTables := TList<TFFTableEntry>.Create;
+end;
+
+destructor TFFRunner.Destroy;
+begin
+  FFrames.Free;
+  FTables.Free;
+  inherited;
+end;
+
+procedure TFFRunner.Stop;
+begin
+  FStopped := True;
+end;
+
+procedure TFFRunner.Bind(const ABinding: TFFTargetBinding;
+  const AName: string);
+begin
+  FBound := ABinding;
+  FHasBound := True;
+  FTargetName := AName;
+end;
+
+function TFFRunner.FindFrame(ASeq: Cardinal;
+  out AMapping: TFFMapping): Boolean;
+var
+  I: Integer;
+begin
+  for I := FFrames.Count - 1 downto 0 do
+    if FFrames[I].Seq = ASeq then
+    begin
+      AMapping := FFrames[I].Mapping;
+      Exit(True);
+    end;
+  Exit(False);
+end;
+
+function TFFRunner.FindTable(const AName: string;
+  out ARows: TArray<TFFAxElement>): Boolean;
+var
+  I: Integer;
+begin
+  for I := FTables.Count - 1 downto 0 do
+    if FTables[I].Name = AName then
+    begin
+      ARows := FTables[I].Rows;
+      Exit(True);
+    end;
+  Exit(False);
+end;
+
+procedure TFFRunner.PushFrame(ASeq: Cardinal; const AMapping: TFFMapping);
+var
+  Entry: TFFFrameEntry;
+begin
+  Entry.Seq := ASeq;
+  Entry.Mapping := AMapping;
+  FFrames.Add(Entry);
+  while FFrames.Count > FFKeepFrames do
+    FFrames.Delete(0);
+end;
+
+procedure TFFRunner.PushTable(const AName: string;
+  const ARows: TArray<TFFAxElement>);
+var
+  Entry: TFFTableEntry;
+begin
+  Entry.Name := AName;
+  Entry.Rows := ARows;
+  FTables.Add(Entry);
+  while FTables.Count > FFKeepTables do
+    FTables.Delete(0);
+end;
+
+procedure TFFRunner.AddFrame(const ASeq: Cardinal;
+  const AMapping: TFFMapping);
+begin
+  PushFrame(ASeq, AMapping);
+end;
+
+function TFFRunner.PublishFrame(ASeq: Cardinal; const ARegion: TFFRect4;
+  const ASize: TFFUInt2; const ARoots: TArray<TFFAxNode>;
+  out ATableName: string; out AElements: TArray<TFFAxElement>;
+  out AUnchanged: Boolean; out ATruncated: Boolean;
+  out AErr: string): Boolean;
+var
+  Mapping: TFFMapping;
+  Nodes: TArray<TFFAxNode>;
+  Rows: TArray<TFFAxElement>;
+begin
+  ATableName := '';
+  SetLength(AElements, 0);
+  AUnchanged := False;
+  ATruncated := False;
+  AErr := '';
+  Mapping.RegionX := ARegion[0];
+  Mapping.RegionY := ARegion[1];
+  Mapping.RegionW := ARegion[2];
+  Mapping.RegionH := ARegion[3];
+  Mapping.FrameW := Integer(ASize[0]);
+  Mapping.FrameH := Integer(ASize[1]);
+  PushFrame(ASeq, Mapping);
+  if not FHasBound then
+    Exit(True);
+  if not FAx.Tree(FBound, ARegion, ASize, Nodes, AErr) then
+    Exit(False);
+  FFElementTable(Nodes, FBound, ASize, Rows, ATruncated);
+  AElements := Rows;
+  if FHasLastTable and RowsEqual(FLastRows, Rows) and
+    (FLastFrame[0] = ASize[0]) and (FLastFrame[1] = ASize[1]) then
+  begin
+    { Same elements and frame as the last table: resend the last name. }
+    if FTables.Count > 0 then
+      ATableName := FTables[FTables.Count - 1].Name;
+    AUnchanged := True;
+    Exit(True);
+  end;
+  Inc(FTableSerial);
+  ATableName := 't' + IntToStr(FTableSerial);
+  PushTable(ATableName, Rows);
+  FLastRows := Rows;
+  FLastFrame := ASize;
+  FHasLastTable := True;
+  Exit(True);
+end;
+
+function TFFRunner.RunElement(const ACmd: TFFWireCommand; AN: Cardinal;
+  const AText: string; AAction: TFFElementAction;
+  var ARes: TFFCommandResult): Boolean;
+var
+  Rows: TArray<TFFAxElement>;
+  I: Integer;
+  Found: Boolean;
+  Mapping: TFFMapping;
+  Nodes: TArray<TFFAxNode>;
+  TreeErr: string;
+  TableRows: TArray<TFFAxElement>;
+  Truncated: Boolean;
+  Element: TFFAxElement;
+  Act: TFFAxAction;
+  Via: string;
+  ActErr: string;
+begin
+  Result := True;
+  if not FHasBound then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFErrNoTargetApp;
+    Exit;
+  end;
+  if not ACmd.HasElement then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFErrElementNoTable;
+    Exit;
+  end;
+  if Cardinal(ACmd.ElementN) <> AN then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFErrElementIdDiffers;
+    Exit;
+  end;
+  if not FindTable(ACmd.ElementTable, Rows) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFStaleTarget;
+    Exit;
+  end;
+  Found := False;
+  Element := Default(TFFAxElement);
+  for I := 0 to High(Rows) do
+    if Rows[I].HasN and (Rows[I].N = AN) then
+    begin
+      Element := Rows[I];
+      Found := True;
+      Break;
+    end;
+  if not Found then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFStaleTarget;
+    Exit;
+  end;
+  if FFrames.Count = 0 then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFNoFrameMapping;
+    Exit;
+  end;
+  Mapping := FFrames[FFrames.Count - 1].Mapping;
+  { The frame is [w, h]; rebuild the TFFUInt2 the backends expect. }
+  var Region: TFFRect4;
+  var Size: TFFUInt2;
+  Region[0] := Mapping.RegionX;
+  Region[1] := Mapping.RegionY;
+  Region[2] := Mapping.RegionW;
+  Region[3] := Mapping.RegionH;
+  Size[0] := Cardinal(Mapping.FrameW);
+  Size[1] := Cardinal(Mapping.FrameH);
+  if not FAx.Tree(FBound, Region, Size, Nodes, TreeErr) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := TreeErr;
+    Exit;
+  end;
+  FFElementTable(Nodes, FBound, Size, TableRows, Truncated);
+  Found := False;
+  for I := 0 to High(TableRows) do
+    if FFElementSame(Element, TableRows[I]) then
+    begin
+      Element := TableRows[I];
+      Found := True;
+      Break;
+    end;
+  if not Found then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFStaleTarget;
+    Exit;
+  end;
+  if FFElementDisabled(Element) and (AAction <> eaFocus) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFErrElementDisabled;
+    Exit;
+  end;
+  if FFBackgroundFocusRefusal(FMode, AAction, Element.Role) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFErrBackgroundFocus;
+    Exit;
+  end;
+  ARes.HasElementReadBack := True;
+  ARes.Role := Element.Role;
+  ARes.HasTitle := Element.HasTitle;
+  ARes.Title := Element.Title;
+  ARes.HasLabel := Element.HasLabel;
+  ARes.LabelName := Element.LabelName;
+  if FMode = fmDryRun then
+  begin
+    ARes.Ok := True;
+    ARes.HasVia := True;
+    ARes.Via := 'dry-run';
+    SetLength(ARes.Planned, 1);
+    ARes.Planned[0] := 'ax ' + FFElementActionVerb(AAction) + ' #' +
+      IntToStr(AN);
+    Exit;
+  end;
+  case AAction of
+    eaPress:
+      Act.Kind := aakPress;
+    eaFocus:
+      Act.Kind := aakFocus;
+  else
+    Act.Kind := aakInsert;
+  end;
+  Act.Text := AText;
+  if FAx.Act(FBound, Element, Act, Via, ActErr) then
+  begin
+    ARes.Ok := True;
+    ARes.HasVia := True;
+    ARes.Via := Via;
+  end
+  else
+  begin
+    ARes.HasError := True;
+    ARes.Error := ActErr;
+  end;
+end;
+
+procedure TFFRunner.RunCommand(const ACmd: TFFWireCommand; ANow: Double;
+  out ARes: TFFCommandResult);
+var
+  Line: TFFLine;
+  Err: string;
+  N: Cardinal;
+  EText: string;
+  EAction: TFFElementAction;
+  Seq: Cardinal;
+  Mapping: TFFMapping;
+  Events: TFFPlannedEventList;
+  Via: string;
+  PostErr: string;
+  Released: TFFStringArray;
+  Ups: TArray<TFFPlannedEvent>;
+  RelErr: string;
+  Hint: string;
+  DryPlanned: Boolean;
+  I: Integer;
+begin
+  ARes := Default(TFFCommandResult);
+  ARes.CmdId := ACmd.CmdId;
+  ARes.At := ANow;
+
+  if FStopped then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFErrStoppedByUser;
+    Exit;
+  end;
+  if not FFLineParse(ACmd.Line, Err, Line) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := 'bad_command: ' + Err;
+    Exit;
+  end;
+  if not FFLinePostsInput(Line) then
+  begin
+    ARes.Ok := True;
+    ARes.HasVia := True;
+    ARes.Via := 'noop';
+    Exit;
+  end;
+  if not FFCheckMode(FMode, ACmd.HasMode, ACmd.Mode, FDriveConsent,
+    FHasBound, Err) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := Err;
+    Exit;
+  end;
+
+  if FFLineIsElement(Line) then
+  begin
+    if FFLineElementAction(Line, N, EText, EAction) then
+      RunElement(ACmd, N, EText, EAction, ARes)
+    else
+    begin
+      ARes.HasError := True;
+      ARes.Error := FFErrElementNoTable;
+    end;
+    Exit;
+  end;
+
+  if (Line.Kind = lkRelease) and (Line.Key = 'all') then
+  begin
+    { Rust checks Mode::DryRun only: guide mode actually releases what the
+      agent still holds. }
+    if FMode = fmDryRun then
+    begin
+      ARes.Ok := True;
+      ARes.HasVia := True;
+      ARes.Via := 'dry-run';
+      SetLength(ARes.Planned, 1);
+      ARes.Planned[0] := 'release all';
+    end
+    else
+    begin
+      { A release failure is logged, never fatal: released stays empty. }
+      Released := nil;
+      FInput.ReleaseAll(Released, RelErr);
+      ARes.Ok := True;
+      ARes.HasVia := True;
+      ARes.Via := 'hid-events';
+      ARes.HasReleased := True;
+      SetLength(ARes.Released, Length(Released));
+      for I := 0 to High(Released) do
+        ARes.Released[I] := Released[I];
+    end;
+    Exit;
+  end;
+
+  if Line.Kind = lkOpen then
+  begin
+    if not FFCheckOpen(FHasBound, FTargetName, Line.Target, FMode,
+      DryPlanned, Err) then
+    begin
+      ARes.HasError := True;
+      ARes.Error := Err;
+    end
+    else
+    begin
+      ARes.Ok := True;
+      ARes.HasVia := True;
+      ARes.Via := 'dry-run';
+      SetLength(ARes.Planned, 1);
+      ARes.Planned[0] := 'open';
+    end;
+    Exit;
+  end;
+
+  if ACmd.HasFrameSeq then
+    Seq := ACmd.FrameSeq
+  else if ACmd.HasSeq then
+    Seq := ACmd.Seq
+  else
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFNoFrameMapping;
+    Exit;
+  end;
+  if not FindFrame(Seq, Mapping) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := FFNoFrameMapping;
+    Exit;
+  end;
+  if not FFLinePlan(Line, Mapping, Events, Err) then
+  begin
+    ARes.HasError := True;
+    ARes.Error := Err;
+    Exit;
+  end;
+
+  if FMode = fmDryRun then
+  begin
+    ARes.Ok := True;
+    ARes.HasVia := True;
+    ARes.Via := 'dry-run';
+    SetLength(ARes.Planned, Length(Events));
+    for I := 0 to High(Events) do
+      ARes.Planned[I] := FFEventText(Events[I]);
+    Exit;
+  end;
+
+  SetLength(Ups, Length(Events));
+  for I := 0 to High(Events) do
+    Ups[I] := Events[I];
+  if FInput.Post(Ups, FMode, FHasBound, FBound, Via, PostErr) then
+  begin
+    ARes.Ok := True;
+    ARes.HasVia := True;
+    ARes.Via := Via;
+  end
+  else
+  begin
+    { Part of the events may have gone out: let go of anything the agent
+      still holds before reporting the failure. }
+    Released := nil;
+    FInput.LetGo(Released, RelErr);
+    Hint := '';
+    if (FPlatform = 'windows') and (FMode = fmBackground) and
+      (PostErr = 'off_target_window') then
+      Hint := FFRefusalHint(Events);
+    if Hint <> '' then
+    begin
+      FRefusalCmd := ACmd.CmdId;
+      FRefusalHint := Hint;
+    end;
+    ARes.HasError := True;
+    ARes.Error := PostErr;
+  end;
+end;
+
+end.

@@ -45,6 +45,7 @@ uses
   Freefall.Privacy,
   Freefall.Backend,
   Freefall.Backend.Fakes,
+  Freefall.Runner,
   Freefall.Images,
   Freefall.Backend.Win.Dpi,
   Freefall.Backend.Win.Capture,
@@ -605,6 +606,97 @@ end;
 
 { ------- the scripted demo ------- }
 
+{ Build a runner bound to fake backends for one scripted target: a window tree
+  (an enabled button and a disabled field) and one published frame, so element
+  and pointer lines have something to act on. The caller owns ARunner. }
+procedure BuildRunnerSession(out ARig: TFFFakeBackends; out ARunner: TFFRunner;
+  out ATableName: string);
+var
+  Binding: TFFTargetBinding;
+  Region: TFFRect4;
+  Size: TFFUInt2;
+  Nodes: TArray<TFFAxNode>;
+  Node: TFFAxNode;
+  Elements: TArray<TFFAxElement>;
+  Unchanged: Boolean;
+  Truncated: Boolean;
+  Err: string;
+begin
+  ATableName := '';
+  Binding.Pid := 4242;
+  Binding.StartTime := 777;
+  ARig := FFMakeFakeBackends(True, Binding);
+
+  Node := Default(TFFAxNode);
+  Node.Role := 'button';
+  Node.Title := 'Save';
+  Node.Enabled := True;
+  Node.HasOwner := True;
+  Node.Owner := Binding;
+  Node.Rect[0] := 100; Node.Rect[1] := 50;
+  Node.Rect[2] := 60; Node.Rect[3] := 20;
+  SetLength(Nodes, 2);
+  Nodes[0] := Node;
+  Node := Default(TFFAxNode);
+  Node.Role := 'field';
+  Node.Title := 'Search';
+  Node.Enabled := False;
+  Node.HasOwner := True;
+  Node.Owner := Binding;
+  Node.Rect[0] := 100; Node.Rect[1] := 120;
+  Node.Rect[2] := 200; Node.Rect[3] := 24;
+  Nodes[1] := Node;
+  ARig.Ax.TreeNodes := Nodes;
+
+  ARunner := TFFRunner.Create(ARig.Input, ARig.Ax, fmDryRun, False,
+    'windows');
+  ARunner.Bind(Binding, 'demo app');
+
+  Region[0] := 0; Region[1] := 0; Region[2] := 1280; Region[3] := 800;
+  Size[0] := 1280; Size[1] := 800;
+  if not ARunner.PublishFrame(1, Region, Size, Nodes, ATableName, Elements,
+      Unchanged, Truncated, Err) then
+    ATableName := '';
+end;
+
+{ Print one batch of command results the way computer.command.results carries
+  them: ok/error, via, planned events, element read-back and released names. }
+procedure PrintResults(const AResults: TArray<TFFCommandResult>);
+var
+  R: TFFCommandResult;
+  I, J: Integer;
+  S: string;
+begin
+  for I := 0 to High(AResults) do
+  begin
+    R := AResults[I];
+    if R.HasError then
+      Show('  result ' + R.CmdId + ': error ' + R.Error)
+    else if R.HasVia then
+      Show('  result ' + R.CmdId + ': ok via=' + R.Via)
+    else
+      Show('  result ' + R.CmdId + ': ok');
+    for J := 0 to High(R.Planned) do
+      Show('    planned[' + IntToStr(J) + '] ' + R.Planned[J]);
+    if R.HasElementReadBack then
+    begin
+      S := '    element role=' + R.Role;
+      if R.HasTitle then
+        S := S + ' title=' + R.Title;
+      if R.HasLabel then
+        S := S + ' label=' + R.LabelName;
+      Show(S);
+    end;
+    if R.HasReleased then
+    begin
+      S := '    released';
+      for J := 0 to High(R.Released) do
+        S := S + ' ' + R.Released[J];
+      Show(S);
+    end;
+  end;
+end;
+
 procedure AddDemoDisplay(Disps: TJSONArray);
 var
   Disp: TJSONObject;
@@ -677,25 +769,52 @@ end;
 
 procedure DemoCommandResults;
 var
-  Res: TFFCommandResult;
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
+  Results: TArray<TFFCommandResult>;
+  Cmd: TFFWireCommand;
   Env: TFFEnvelope;
 begin
-  Show('-- computer.command.results (client -> brain)');
-  Res.CmdId := 'cmd-1';
-  Res.Ok := True;
-  Res.At := NextTs;
-  Res.HasError := False;
-  Res.HasVia := True;
-  Res.Via := 'hid-events';
-  SetLength(Res.Planned, 2);
-  Res.Planned[0] := 'key ctrl down';
-  Res.Planned[1] := 'key ctrl up';
-  Env := MakeClientEnvelope('computer.command.results');
+  Show('-- computer.command.results (client -> brain, run through TFFRunner)');
+  BuildRunnerSession(Rig, Runner, TableName);
   try
-    FFWriteCommandResults(Env.Data, [Res]);
-    SendEnvelope(Env, FA, 'A->channel');
+    SetLength(Results, 3);
+
+    { Element line: identity re-read, read-back, and the dry-run plan of the
+      ax verb against the published table. }
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'cmd-1';
+    Cmd.Line := 'press #1';
+    Cmd.HasElement := True;
+    Cmd.ElementTable := TableName;
+    Cmd.ElementN := 1;
+    Runner.RunCommand(Cmd, NextTs, Results[0]);
+
+    { Pointer line: planned move + click in the published frame. }
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'cmd-2';
+    Cmd.Line := 'click 100 100';
+    Cmd.HasSeq := True;
+    Cmd.Seq := 1;
+    Runner.RunCommand(Cmd, NextTs, Results[1]);
+
+    { Release-all line: the dry-run plans the release. }
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'cmd-3';
+    Cmd.Line := 'release all';
+    Runner.RunCommand(Cmd, NextTs, Results[2]);
+
+    PrintResults(Results);
+    Env := MakeClientEnvelope('computer.command.results');
+    try
+      FFWriteCommandResults(Env.Data, Results);
+      SendEnvelope(Env, FA, 'A->channel');
+    finally
+      Env.Free;
+    end;
   finally
-    Env.Free;
+    Runner.Free;
   end;
 end;
 
@@ -803,7 +922,7 @@ begin
   try
     Cmd := TJSONObject.Create;
     FFWriteString(Cmd, 'cmd_id', 'c-1');
-    FFWriteString(Cmd, 'line', 'circle 100 100 5');
+    FFWriteString(Cmd, 'line', 'click 100 100');
     Cmds := TJSONArray.Create;
     Cmds.AddElement(Cmd);
     FFWriteArray(Env.Data, 'cmds', Cmds);
@@ -979,27 +1098,39 @@ end;
 
 procedure SendCommandResults(const Events: TFFCommandsEvent);
 var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
   Results: TArray<TFFCommandResult>;
+  Cmd: TFFWireCommand;
   Env: TFFEnvelope;
   I: Integer;
 begin
-  SetLength(Results, Length(Events.Cmds));
-  for I := 0 to High(Events.Cmds) do
-  begin
-    Results[I].CmdId := Events.Cmds[I].CmdId;
-    Results[I].Ok := True;
-    Results[I].At := NextTs;
-    Results[I].HasVia := True;
-    Results[I].Via := 'dry-run';
-    SetLength(Results[I].Planned, 1);
-    Results[I].Planned[0] := Events.Cmds[I].Line;
-  end;
-  Env := MakeClientEnvelope('computer.command.results');
+  BuildRunnerSession(Rig, Runner, TableName);
   try
-    FFWriteCommandResults(Env.Data, Results);
-    SendEnvelope(Env, FLive, 'livedemo->brain');
+    SetLength(Results, Length(Events.Cmds));
+    for I := 0 to High(Events.Cmds) do
+    begin
+      Cmd := Events.Cmds[I];
+      if not Cmd.HasFrameSeq and not Cmd.HasSeq then
+      begin
+        { The scripted brain sends lines without seq: run them against frame
+          1, the one BuildRunnerSession published. }
+        Cmd.HasSeq := True;
+        Cmd.Seq := 1;
+      end;
+      Runner.RunCommand(Cmd, NextTs, Results[I]);
+    end;
+    PrintResults(Results);
+    Env := MakeClientEnvelope('computer.command.results');
+    try
+      FFWriteCommandResults(Env.Data, Results);
+      SendEnvelope(Env, FLive, 'livedemo->brain');
+    finally
+      Env.Free;
+    end;
   finally
-    Env.Free;
+    Runner.Free;
   end;
 end;
 

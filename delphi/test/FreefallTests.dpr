@@ -18,7 +18,8 @@ uses
   Test.Schema,
   Test.Envelope,
   Test.Transport,
-  Test.Backend;
+  Test.Backend,
+  Test.Runner;
 
 var
   Runner: ITestRunner;
@@ -41,6 +42,7 @@ begin
     TDUnitX.RegisterTestFixture(TEnvelopeTests);
     TDUnitX.RegisterTestFixture(TTransportTests);
     TDUnitX.RegisterTestFixture(TBackendTests);
+    TDUnitX.RegisterTestFixture(TRunnerTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;
