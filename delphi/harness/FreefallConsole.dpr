@@ -54,6 +54,9 @@ uses
   Freefall.Backend.Win.Capture,
   Freefall.Backend.Win.Capture.Window,
   Freefall.Backend.Win.WindowList,
+  Freefall.Backend.Win.Probe,
+  Freefall.Backend.Win.Hooks,
+  Freefall.Backend.Win.Input,
   Vcl.Graphics,
   Vcl.Imaging.pngimage;
 
@@ -303,6 +306,7 @@ begin
   Show('  livecap [display]               real full-screen capture -> livecap_N.jpg');
   Show('  loop                            scripted TFFClient session round trip');
   Show('  inspect                         fake backend state dump');
+  Show('  win                             stage-4 Win backend wiring (input/probe/monitor)');
   Show('  exit                            quit');
 end;
 
@@ -486,6 +490,87 @@ begin
   if Length(Names) > 0 then
     S := S + ', ' + JoinStrings(Names);
   Show(S);
+end;
+
+{ ------- stage-4 Drive: real Win backend wiring ------- }
+
+{ Decimal string of a UInt64 (start times are 64-bit FILETIME ticks). }
+function FFUint64Str(V: UInt64): string;
+var
+  S: string;
+  U: UInt64;
+begin
+  if V = 0 then
+    Exit('0');
+  S := '';
+  U := V;
+  while U > 0 do
+  begin
+    S := Char(Ord('0') + Integer(U mod 10)) + S;
+    U := U div 10;
+  end;
+  Result := S;
+end;
+
+{ Wire the real Windows backends and exercise them read-only: the input
+  backend, the process probe and the live user-input monitor. Nothing is
+  posted to the OS and the headless suite never calls this (it drives the
+  fakes), so this is the stage-4 drive wiring probe: it proves the three Win
+  units link into the program and assemble into TFFBackends. }
+procedure CmdWin;
+var
+  Backends: TFFBackends;
+  Monitor: TFFHookMonitor;
+  MonitorErr: string;
+  Wins: TArray<TFFWindowEntry>;
+  Events: TArray<TFFUserEvent>;
+  StartTime: UInt64;
+  Img: string;
+  I: Integer;
+begin
+  Show('== Freefall Win backends (stage-4 drive wiring) ==');
+
+  Backends.Input := TFFWinInput.Create;
+  Backends.Probe := TFFWinProbe.Create;
+  Show('input: ' + Backends.Input.Name);
+
+  Wins := FFWindows;
+  Show('windows: ' + IntToStr(Length(Wins)));
+  for I := 0 to High(Wins) do
+  begin
+    if I >= 5 then
+    begin
+      Show('  ... ' + IntToStr(Length(Wins) - 5) + ' more');
+      Break;
+    end;
+    Show('  [' + IntToStr(I) + '] pid=' + IntToStr(Wins[I].Info.Owner.Pid) +
+      ' start=' + FFUint64Str(Wins[I].Info.Owner.StartTime));
+  end;
+
+  if Length(Wins) > 0 then
+  begin
+    if FFStartTimeRaw(Wins[0].Info.Owner.Pid, StartTime) then
+      Show('raw start: ' + FFUint64Str(StartTime));
+    if FFImagePathRaw(Wins[0].Info.Owner.Pid, Img) then
+      Show('raw image: ' + Img);
+    if Backends.Probe.StartTime(Wins[0].Info.Owner.Pid, StartTime) then
+      Show('probe start: ' + FFUint64Str(StartTime));
+  end;
+  Backends.Probe := nil;
+
+  { Live user-input monitor: install, drain once, tear down. }
+  Monitor := FFStartMonitor(MonitorErr);
+  if Monitor = nil then
+    Show('monitor: ' + MonitorErr)
+  else
+  begin
+    Show('monitor: hooks installed, user inputs=' +
+      FFUint64Str(FFUserInputCount));
+    Monitor.Drain(Events);
+    Show('drain: ' + IntToStr(Length(Events)) + ' event(s)');
+    Monitor.Free;
+  end;
+  Backends.Input := nil;
 end;
 
 { ------- stage-2 spike commands ------- }
@@ -1616,6 +1701,8 @@ begin
     CmdLoop
   else if Low = 'inspect' then
     CmdInspect
+  else if Low = 'win' then
+    CmdWin
   else if (Low = 'exit') or (Low = 'quit') then
     Result := False
   else
