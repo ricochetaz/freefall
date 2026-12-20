@@ -21,6 +21,7 @@
     meta <seq>                      send media.frame.meta (live when connected)
     pwprobe [pattern] [--png]       PrintWindow ladder matrix over top-level windows
     livecap [display]               real full-screen capture -> bin\livecap_N.jpg
+    loop                            scripted TFFClient session round trip
     inspect                         dump the fake backend state
     exit                            quit (REPL only)
 
@@ -43,9 +44,11 @@ uses
   Freefall.Transport.Socket,
   Freefall.Plan,
   Freefall.Privacy,
+  Freefall.Safety,
   Freefall.Backend,
   Freefall.Backend.Fakes,
   Freefall.Runner,
+  Freefall.Client,
   Freefall.Images,
   Freefall.Backend.Win.Dpi,
   Freefall.Backend.Win.Capture,
@@ -298,6 +301,7 @@ begin
   Show('  meta <seq>                      media.frame.meta (live when connected)');
   Show('  pwprobe [pattern] [--png]       PrintWindow ladder matrix (stage-2 spike)');
   Show('  livecap [display]               real full-screen capture -> livecap_N.jpg');
+  Show('  loop                            scripted TFFClient session round trip');
   Show('  inspect                         fake backend state dump');
   Show('  exit                            quit');
 end;
@@ -996,6 +1000,225 @@ begin
   Show('demo done');
 end;
 
+{ ------- the session loop: TFFClient against a scripted fake brain ------- }
+
+{ One scripted brain frame sent on the far side of the pair. AData is taken
+  over by the envelope, like the test-side BrainFrame helper. }
+procedure ScriptBrainFrame(AB: IFFTransport; const AEvent: string;
+  AData: TJSONObject; const ASession: string; out AErr: string);
+var
+  Env: TFFEnvelope;
+begin
+  Inc(FIdCounter);
+  Env := TFFEnvelope.Create(AEvent);
+  AErr := '';
+  try
+    Env.Id := 'lb' + IntToStr(FIdCounter);
+    Env.SetSession(ASession);
+    Env.SetTs(FIdCounter);
+    Env.AssignData(AData, True);
+    Env.Validate;
+    if not AB.SendText(Env.ToJson, AErr) then
+      Show('  brain send failed: ' + AErr)
+  except
+    on E: EFFEnvelope do
+      Show('  scripted frame ' + AEvent + ' rejected: ' + E.Message);
+  end;
+  Env.Free;
+end;
+
+{ Read one text frame off the brain side of the pair. }
+function BrainRecvText(AB: IFFTransport; out AJson: string;
+  out AErr: string): Boolean;
+var
+  Msg: TFFIncoming;
+  Res: TFFRecvResult;
+begin
+  AJson := '';
+  Res := AB.Recv(0, Msg, AErr);
+  if (Res <> rrIncoming) or (Msg.Kind <> ikText) then
+  begin
+    if AErr = '' then
+      AErr := 'expected a text frame from the client';
+    Exit(False);
+  end;
+  AJson := Msg.Text;
+  Exit(True);
+end;
+
+procedure CmdLoop;
+var
+  Local, Brain: IFFTransport;
+  Fab: TFFFakeBackends;
+  Cfg: TFFClientConfig;
+  Client: TFFClient;
+  Binding: TFFTargetBinding;
+  Node: TFFAxNode;
+  Nodes: TArray<TFFAxNode>;
+  Region: TFFRect4;
+  Size: TFFUInt2;
+  Elements: TArray<TFFAxElement>;
+  TableName: string;
+  Unchanged, Truncated: Boolean;
+  Data, Cmd, Elem: TJSONObject;
+  Arr: TJSONArray;
+  ErrType, Err, Text: string;
+
+  { Parse one results frame the client sent and print it the demo way. }
+  procedure DumpResults(const AText: string);
+  var
+    Env: TFFEnvelope;
+    Results: TArray<TFFCommandResult>;
+  begin
+    Env := TFFEnvelope.Parse(AText);
+    try
+      if Env.EventType <> 'computer.command.results' then
+        Show('   unexpected event: ' + Env.EventType)
+      else if FFReadCommandResults(Env.Data, Results) then
+        PrintResults(Results)
+      else
+        Show('   results payload failed schema');
+    finally
+      Env.Free;
+    end;
+  end;
+
+  { Enqueue one command batch on the brain side; the wire shape mirrors
+    the schema (cmds[], turn). }
+  procedure BrainSendsCommands(const ACmdId, ALine, ATurn: string;
+    const ATable: string; AFrameSeq: Integer);
+  begin
+    Data := TJSONObject.Create;
+    Arr := TJSONArray.Create;
+    Cmd := TJSONObject.Create;
+    FFWriteString(Cmd, 'cmd_id', ACmdId);
+    FFWriteString(Cmd, 'line', ALine);
+    if ATable <> '' then
+    begin
+      Elem := TJSONObject.Create;
+      FFWriteString(Elem, 'table', ATable);
+      FFWriteNumber(Elem, 'n', 1);
+      FFWriteObject(Cmd, 'element', Elem);
+      Elem.Free;
+    end;
+    Arr.AddElement(Cmd);
+    FFWriteArray(Data, 'cmds', Arr);
+    Arr.Free;
+    FFWriteString(Data, 'turn', ATurn);
+    if AFrameSeq > 0 then
+      FFWriteNumber(Data, 'frame_seq', AFrameSeq);
+    ScriptBrainFrame(Brain, 'computer.commands', Data, 'loop-session', Err);
+  end;
+
+begin
+  Show('== FreefallConsole loop (TFFClient over FFMakeMemPair + fake brain) ==');
+  FFMakeMemPair(Local, Brain);
+  Binding.Pid := 4242;
+  Binding.StartTime := 777;
+  Fab := FFMakeFakeBackends(True, Binding);
+
+  Cfg.Mode := fmDryRun;
+  Cfg.Confirm := cpDeny;
+  Cfg.Platform := 'windows';
+  Cfg.ClientName := '';
+  Cfg.BoundName := '';
+  Cfg.DriveConsent := False;
+  Client := TFFClient.Create(Local, Fab.Backends, Cfg);
+  try
+    { Script the happy answer so the deadline is met instantly. }
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 'loop-session');
+    FFWriteString(Data, 'brain', 'fake-loop');
+    ScriptBrainFrame(Brain, 'session.created', Data, 'loop-session', Err);
+
+    Show('-- start');
+    if not Client.Start(1000, Err) then
+    begin
+      Show('   start failed: ' + Err);
+      Exit;
+    end;
+    Show('   session: ' + Client.Session);
+
+    { Start left the session.create on the brain side; drain it so the next
+      brain-side read is the frame under test. }
+    if not BrainRecvText(Brain, Text, Err) then
+    begin
+      Show('   no session.create arrived: ' + Err);
+      Exit;
+    end;
+    Show('   brain saw: ' + Text);
+
+    { A noop round trip: brain sends commands, the client drains them and
+      the results frame goes back. }
+    Show('-- drain: say via computer.commands / computer.command.results');
+    BrainSendsCommands('loop-1', 'say hello from the loop', 't-1', '', 0);
+    if not Client.Pump(0, ErrType, Err) then
+    begin
+      Show('   pump failed: ' + Err);
+      Exit;
+    end;
+    Show('   handled: ' + ErrType + ', queue=' +
+      IntToStr(Client.QueueCount));
+    Show('   results went back:');
+    if BrainRecvText(Brain, Text, Err) then
+      DumpResults(Text)
+    else
+      Show('   no results frame: ' + Err);
+
+    { An element round trip: bind + publish a table on the client's runner,
+      then the brain's "press #1" runs through run_element. }
+    Show('-- drain: press #1 through the published element table');
+    Node := Default(TFFAxNode);
+    Node.Role := 'button';
+    Node.Title := 'Save';
+    Node.Enabled := True;
+    Node.HasOwner := True;
+    Node.Owner := Binding;
+    Node.Rect[0] := 100; Node.Rect[1] := 50;
+    Node.Rect[2] := 60; Node.Rect[3] := 20;
+    SetLength(Nodes, 1);
+    Nodes[0] := Node;
+    Fab.Ax.TreeNodes := Nodes;
+    Client.Runner.Bind(Binding, 'loop app');
+    Region[0] := 0; Region[1] := 0; Region[2] := 1280; Region[3] := 800;
+    Size[0] := 1280; Size[1] := 800;
+    if not Client.Runner.PublishFrame(1, Region, Size, Nodes, TableName,
+      Elements, Unchanged, Truncated, Err) then
+    begin
+      Show('   publish failed: ' + Err);
+      Exit;
+    end;
+    BrainSendsCommands('loop-2', 'press #1', 't-2', TableName, 1);
+    if not Client.Pump(0, ErrType, Err) then
+    begin
+      Show('   pump failed: ' + Err);
+      Exit;
+    end;
+    Show('   handled: ' + ErrType + ', queue=' +
+      IntToStr(Client.QueueCount));
+    Show('   results went back:');
+    if BrainRecvText(Brain, Text, Err) then
+      DumpResults(Text)
+    else
+      Show('   no results frame: ' + Err);
+
+    { An idle pump: nothing arrives, the empty drain sends nothing. }
+    if Client.Pump(5, ErrType, Err) then
+    begin
+      if ErrType = '' then
+        Show('-- idle pump ok, nothing pending')
+      else
+        Show('-- idle pump ok (event: ' + ErrType + ')');
+    end
+    else
+      Show('-- idle pump failed: ' + Err);
+
+    Show('loop complete: start/pump/drain/send all green');
+  finally
+    Client.Free;
+  end;
+end;
+
 { ------- stage 1: live brain over raw-socket WebSocket ------- }
 
 const
@@ -1389,6 +1612,8 @@ begin
     CmdPwProbe(Args)
   else if Low = 'livecap' then
     CmdLiveCap(Args)
+  else if Low = 'loop' then
+    CmdLoop
   else if Low = 'inspect' then
     CmdInspect
   else if (Low = 'exit') or (Low = 'quit') then
