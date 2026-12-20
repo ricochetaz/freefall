@@ -46,6 +46,8 @@ type
     [Test]
     procedure AxQueryAnswerCarriesAppWhenBound;
     [Test]
+    procedure AxQueryReadsTheTreeFreshAfterCapture;
+    [Test]
     procedure WaitGateHoldsUntilTheClockMoves;
     [Test]
     procedure SayAndErrorAreRecorded;
@@ -687,6 +689,121 @@ begin
     finally
       Env.Free;
     end;
+  finally
+    C.Free;
+  end;
+end;
+
+{ session.rs reads a fresh tree per ax.query; the answer must not come from
+  a cached table. After a capture, the fake tree grows a second button and
+  the query answers with both, the frame of the last capture, and the fake
+  records exactly one extra tree read. }
+procedure TClientTests.AxQueryReadsTheTreeFreshAfterCapture;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err, S: string;
+  Env: TFFEnvelope;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Arr, FArr: TJSONArray;
+  El: TJSONObject;
+  Node: TFFAxNode;
+  Nodes: TArray<TFFAxNode>;
+  Binding: TFFTargetBinding;
+  J: Integer;
+  NumSave, NumSearch: Integer;
+  EvType: string;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, 'Notepad', True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    Binding.Pid := 4242;
+    Binding.StartTime := 777;
+    C.Runner.Bind(Binding, 'Notepad');
+
+    Node := Default(TFFAxNode);
+    Node.Role := 'button';
+    Node.Title := 'Save';
+    Node.Enabled := True;
+    Node.HasOwner := True;
+    Node.Owner := Binding;
+    Node.Rect[0] := 100;
+    Node.Rect[1] := 50;
+    Node.Rect[2] := 60;
+    Node.Rect[3] := 20;
+    SetLength(Nodes, 1);
+    Nodes[0] := Node;
+    Fab.Ax.TreeNodes := Nodes;
+
+    Assert.IsTrue(C.CaptureOnce(Err), Err);
+
+    { Drain the capture: binary frame, meta, ax.elements. }
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary frame');
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    { The tree grows since the capture: a second button appears. }
+    SetLength(Nodes, 2);
+    Node := Default(TFFAxNode);
+    Node.Role := 'button';
+    Node.Title := 'Search';
+    Node.Enabled := True;
+    Node.HasOwner := True;
+    Node.Owner := Binding;
+    Node.Rect[0] := 100;
+    Node.Rect[1] := 90;
+    Node.Rect[2] := 60;
+    Node.Rect[3] := 20;
+    Nodes[1] := Node;
+    Fab.Ax.TreeNodes := Nodes;
+
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'query_id', 'q9');
+    Assert.IsTrue(B.SendText(BrainFrame('ax.query', Data, 's-42'), Err));
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'ax.result', 'ax result event');
+      Assert.IsTrue(FFReadString(Env.Data, 'query_id', S) and (S = 'q9'),
+        'query id echoed');
+      Assert.IsTrue(FFReadString(Env.Data, 'app', S) and (S = 'Notepad'),
+        'app name for the private target');
+      Assert.IsTrue(FFReadArray(Env.Data, 'elements', Arr), 'elements');
+      Assert.IsTrue(Arr.Count = 2, 'both buttons in the fresh table');
+      NumSave := 0;
+      NumSearch := 0;
+      for J := 0 to Arr.Count - 1 do
+      begin
+        El := Arr.Items[J] as TJSONObject;
+        Assert.IsTrue(FFReadString(El, 'title', S), 'title present');
+        if S = 'Save' then
+          NumSave := NumSave + 1
+        else if S = 'Search' then
+          NumSearch := NumSearch + 1;
+      end;
+      Assert.IsTrue(NumSave = 1, 'Save in the answer');
+      Assert.IsTrue(NumSearch = 1, 'Search in the answer');
+      Assert.IsTrue(FFReadArray(Env.Data, 'frame', FArr), 'frame present');
+      Assert.IsTrue(FArr.Items[0].ToJSON = '1280', 'frame width');
+      Assert.IsTrue(FArr.Items[1].ToJSON = '800', 'frame height');
+    finally
+      Env.Free;
+    end;
+
+    { Capture read once, the query read again: no cached answer. }
+    Assert.IsTrue(Fab.Ax.ReadList.Count = 2, 'two tree reads');
   finally
     C.Free;
   end;

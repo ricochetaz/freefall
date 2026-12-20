@@ -107,6 +107,13 @@ type
       out ATableName: string; out AElements: TArray<TFFAxElement>;
       out AUnchanged: Boolean; out ATruncated: Boolean;
       out AErr: string): Boolean;
+    { session.rs ax.query: read the bound target's tree afresh over the last
+      frame mapping and build its element table. Unbound, or before the first
+      frame: empty rows, AHasFrame False, nothing read. AErr carries a
+      tree-read failure; AFrame is the frame the table was cut for. }
+    function QueryTable(out ARows: TArray<TFFAxElement>;
+      out AHasFrame: Boolean; out AFrame: TFFUInt2;
+      out AErr: string): Boolean;
     { Run one brain command; ARes carries ok/error/observed exactly the way
       computer.command.results reports it. ANow is the frame clock (at). }
     procedure RunCommand(const ACmd: TFFWireCommand; ANow: Double;
@@ -328,6 +335,35 @@ begin
   FLastRows := Rows;
   FLastFrame := ASize;
   FHasLastTable := True;
+  Exit(True);
+end;
+
+function TFFRunner.QueryTable(out ARows: TArray<TFFAxElement>;
+  out AHasFrame: Boolean; out AFrame: TFFUInt2; out AErr: string): Boolean;
+var
+  Mapping: TFFMapping;
+  Region: TFFRect4;
+  Nodes: TArray<TFFAxNode>;
+  Truncated: Boolean;
+begin
+  SetLength(ARows, 0);
+  AHasFrame := False;
+  AFrame[0] := 0;
+  AFrame[1] := 0;
+  AErr := '';
+  if not FHasBound or (FFrames.Count = 0) then
+    Exit(True);
+  AHasFrame := True;
+  Mapping := FFrames[FFrames.Count - 1].Mapping;
+  Region[0] := Mapping.RegionX;
+  Region[1] := Mapping.RegionY;
+  Region[2] := Mapping.RegionW;
+  Region[3] := Mapping.RegionH;
+  AFrame[0] := Cardinal(Mapping.FrameW);
+  AFrame[1] := Cardinal(Mapping.FrameH);
+  if not FAx.Tree(FBound, Region, AFrame, Nodes, AErr) then
+    Exit(False);
+  FFElementTable(Nodes, FBound, AFrame, ARows, Truncated);
   Exit(True);
 end;
 

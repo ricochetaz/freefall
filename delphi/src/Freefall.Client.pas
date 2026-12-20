@@ -68,9 +68,6 @@ type
     FSeq: Cardinal;
     FGuard: TFFFrameGuard;
     FGuardBound: Boolean;
-    FLastRows: TArray<TFFAxElement>;
-    FLastSize: TFFUInt2;
-    FHasLastFrame: Boolean;
     function NowSec: Double;
     function GetStopped: Boolean;
     function GetQueueCount: Integer;
@@ -169,8 +166,6 @@ begin
   FSeq := 0;
   FGuard := nil;
   FGuardBound := False;
-  SetLength(FLastRows, 0);
-  FHasLastFrame := False;
 end;
 
 destructor TFFClient.Destroy;
@@ -440,9 +435,6 @@ begin
   if not SendFrame(FFEventFrameMeta, Data, Inv) then
     Exit;
 
-  FLastSize := Size;
-  FHasLastFrame := True;
-
   if Bound then
   begin
     { Runner.PublishFrame reads the tree itself and dedups the table; the
@@ -454,7 +446,6 @@ begin
       AErr := Inv;
       Exit;
     end;
-    FLastRows := Elements;
     Msg := Default(TFFAxElementsMsg);
     Msg.Table := TableName;
     Msg.FrameSeq := FSeq;
@@ -531,6 +522,9 @@ var
   CheckErr: string;
   Data: TJSONObject;
   Elems: TJSONArray;
+  Rows: TArray<TFFAxElement>;
+  HasFrame: Boolean;
+  QFrame: TFFUInt2;
   Approved: Boolean;
   I: Integer;
 begin
@@ -593,24 +587,26 @@ begin
   else if ET = 'ax.query' then
   begin
     { Only the bound target's elements; without one, nothing (no other app
-      is read). The rows answer the last published table (session.rs reads a
-      fresh tree over the last frame mapping; the published rows are the same
-      table). The app name appears only for a privately bound session. }
+      is read). The rows are a fresh tree read over the last frame mapping,
+      exactly like session.rs: a cached table would go stale between the
+      capture and the query. The app name appears only for a privately
+      bound session. }
     if FFCheckObject('AXQuery', AEnv.Data, CheckErr) then
       if FFReadString(AEnv.Data, 'query_id', QId) then
       begin
+        if not FRunner.QueryTable(Rows, HasFrame, QFrame, AErr) then
+          Exit(False);
         Data := TJSONObject.Create;
         FFWriteString(Data, 'query_id', QId);
         Elems := TJSONArray.Create;
-        if (FCfg.BoundName <> '') and FHasLastFrame then
-          FFAppendAxElements(Elems, FLastRows);
+        FFAppendAxElements(Elems, Rows);
         FFWriteArray(Data, 'elements', Elems);
         Elems.Free;
-        if (FCfg.BoundName <> '') and FHasLastFrame then
+        if HasFrame then
         begin
           Elems := TJSONArray.Create;
-          Elems.AddElement(FFNumber(Int64(FLastSize[0])));
-          Elems.AddElement(FFNumber(Int64(FLastSize[1])));
+          Elems.AddElement(FFNumber(Int64(QFrame[0])));
+          Elems.AddElement(FFNumber(Int64(QFrame[1])));
           FFWriteArray(Data, 'frame', Elems);
           Elems.Free;
         end;
