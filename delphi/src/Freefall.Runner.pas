@@ -129,6 +129,18 @@ type
       strongest decision wins; AInterrupts collects each nack in order. }
     function PollUser(const AEvents: TArray<TFFUserEvent>; ANow: Double;
       out AInterrupts: TArray<TFFUserInterrupt>): TFFDecision;
+
+    { ---- the session queue drain (session::run_queue) ---- }
+    { Drop every queued command and any pending wait, as the brain's Label
+      Paused/Listening does; the caller still releases held input. }
+    procedure ClearQueue;
+    { Run the head command once, honouring the wait gate: a `wait` line at the
+      front defers the queue until its deadline passes (returns False, leaving
+      the queue intact); otherwise the command runs, is popped, and ARes carries
+      its result. ANow is the frame clock in seconds; a wait line carries
+      milliseconds. The caller loops this with the per-command user poll (the OS
+      input monitor is the Win-hooks stage), mirroring session::run_queue. }
+    function RunNext(ANow: Double; out ARes: TFFCommandResult): Boolean;
   end;
 
 implementation
@@ -740,6 +752,44 @@ begin
     end;
   end;
   Result := Strongest;
+end;
+
+procedure TFFRunner.ClearQueue;
+begin
+  FFQueue.Clear;
+  FHasWake := False;
+  FWake := 0;
+end;
+
+function TFFRunner.RunNext(ANow: Double; out ARes: TFFCommandResult): Boolean;
+var
+  Cmd: TFFWireCommand;
+  Line: TFFLine;
+  Err: string;
+begin
+  Result := False;
+  ARes := Default(TFFCommandResult);
+  if FFQueue.Count = 0 then
+    Exit;
+  Cmd := FFQueue[0];
+  { A `wait` line at the head defers the queue until its deadline; once the
+    time is up the wait runs (as a no-op) and the queue moves on. }
+  if FFLineParse(Cmd.Line, Err, Line) and (Line.Kind = lkWait) and
+    not FStopped then
+  begin
+    if not FHasWake then
+    begin
+      FWake := ANow + (Line.Ms / 1000.0);
+      FHasWake := True;
+    end;
+    if ANow < FWake then
+      Exit;
+    FHasWake := False;
+    FWake := 0;
+  end;
+  RunCommand(Cmd, ANow, ARes);
+  FFQueue.Delete(0);
+  Result := True;
 end;
 
 end.

@@ -339,7 +339,7 @@ begin
   Add('AXResult', 'ax.result', [
     StringField('query_id', True),
     StringField('app', False, True),
-    ArrField('elements', False, akObject, 'AXElement'),
+    ArrField('elements', True, akObject, 'AXElement'),
     ArrField('windows', False, akInteger, '', 4, 4),
     ArrField('frame', False, akInteger, '', 2, 2)
   ]);

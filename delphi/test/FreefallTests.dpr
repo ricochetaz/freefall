@@ -20,7 +20,8 @@ uses
   Test.Transport,
   Test.Backend,
   Test.Runner,
-  Test.Safety;
+  Test.Safety,
+  Test.Client;
 
 var
   Runner: ITestRunner;
@@ -45,6 +46,7 @@ begin
     TDUnitX.RegisterTestFixture(TBackendTests);
     TDUnitX.RegisterTestFixture(TRunnerTests);
   TDUnitX.RegisterTestFixture(TSafetyTests);
+    TDUnitX.RegisterTestFixture(TClientTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;
