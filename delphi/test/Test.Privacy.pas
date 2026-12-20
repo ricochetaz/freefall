@@ -20,6 +20,7 @@ type
     [Test] procedure PrivatePlanCropsAndRefusesClosed;
     [Test] procedure PrivateDisplayFollowsTheTopWindow;
     [Test] procedure GuardLatchesOnForeignFrameAndPidReuse;
+    [Test] procedure FrontmostAppIsTheTargetNameOnlyWhenItIsFront;
   end;
 
 implementation
@@ -349,6 +350,33 @@ begin
   finally
     G.Free;
   end;
+end;
+
+procedure TPrivacyTests.FrontmostAppIsTheTargetNameOnlyWhenItIsFront;
+var
+  App, Other: TFFTargetBinding;
+  Name: string;
+begin
+  App := MakeBinding(42, 1000);
+  Other := MakeBinding(7, 5);
+
+  { Private scope, the bound instance is frontmost: its name goes on the wire. }
+  Assert.IsTrue(FFFrontmostForWire(True, App, True, App, 'FixtureApp', Name));
+  Assert.AreEqual('FixtureApp', Name);
+
+  { Private scope, another instance is frontmost: no name leaves. }
+  Assert.IsFalse(FFFrontmostForWire(True, Other, True, App, 'FixtureApp', Name));
+  Assert.AreEqual('', Name);
+
+  { Full-screen scope: never a name, even with a frontmost owner set. }
+  Assert.IsFalse(FFFrontmostForWire(True, Other, False,
+    Default(TFFTargetBinding), '', Name));
+  Assert.AreEqual('', Name);
+
+  { Private scope, the frontmost owner is unknown: no name. }
+  Assert.IsFalse(FFFrontmostForWire(False, Default(TFFTargetBinding), True,
+    App, 'FixtureApp', Name));
+  Assert.AreEqual('', Name);
 end;
 
 end.

@@ -19,6 +19,7 @@ uses
   Test.Envelope,
   Test.Transport,
   Test.Backend,
+  Test.Background,
   Test.Runner,
   Test.Safety,
   Test.Client;
@@ -44,6 +45,7 @@ begin
     TDUnitX.RegisterTestFixture(TEnvelopeTests);
     TDUnitX.RegisterTestFixture(TTransportTests);
     TDUnitX.RegisterTestFixture(TBackendTests);
+    TDUnitX.RegisterTestFixture(TBackgroundTests);
     TDUnitX.RegisterTestFixture(TRunnerTests);
   TDUnitX.RegisterTestFixture(TSafetyTests);
     TDUnitX.RegisterTestFixture(TClientTests);

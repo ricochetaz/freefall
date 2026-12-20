@@ -121,6 +121,18 @@ function FFPrivateDisplay(const ABinding: TFFTargetBinding;
   const ADisplays: TArray<TFFDisplayInfo>;
   const AWindows: TArray<TFFWindowInfo>; out ADisplayId: Cardinal): Boolean;
 
+{ client.state.frontmost_app: the bound target's name when its instance is
+  frontmost, else no name. Another app's name never leaves the client.
+  AHasFrontmost/AFrontmost is the frontmost window's owner binding (absent when
+  the frontmost owner is unknown); AHasTarget/ABinding/AName describe the
+  Private capture scope (AHasTarget False means full screen, which never names
+  a frontmost app). Returns True and sets AWireName only when the frontmost
+  owner is exactly the bound instance. Mirrors privacy::frontmost_for_wire. }
+function FFFrontmostForWire(const AHasFrontmost: Boolean;
+  const AFrontmost: TFFTargetBinding; const AHasTarget: Boolean;
+  const ABinding: TFFTargetBinding; const AName: string;
+  out AWireName: string): Boolean;
+
 implementation
 
 const
@@ -464,6 +476,24 @@ begin
     end;
   end;
   Exit(False);
+end;
+
+function FFFrontmostForWire(const AHasFrontmost: Boolean;
+  const AFrontmost: TFFTargetBinding; const AHasTarget: Boolean;
+  const ABinding: TFFTargetBinding; const AName: string;
+  out AWireName: string): Boolean;
+begin
+  AWireName := '';
+  Result := False;
+  if not AHasTarget then
+    Exit; { full screen never names a frontmost app }
+  if not AHasFrontmost then
+    Exit;
+  if (AFrontmost.Pid <> ABinding.Pid)
+    or (AFrontmost.StartTime <> ABinding.StartTime) then
+    Exit; { a different instance is frontmost; its name never leaves }
+  AWireName := AName;
+  Result := True;
 end;
 
 end.
