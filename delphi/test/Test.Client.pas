@@ -12,7 +12,7 @@ interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, System.Json,
-  Freefall.Protocol.Types, Freefall.Protocol.Json,
+  Freefall.Protocol.Types, Freefall.Protocol.Json, Freefall.Protocol.Media,
   Freefall.Protocol.Envelope, Freefall.Transport, Freefall.Safety,
   Freefall.Session, Freefall.Privacy, Freefall.Backend.Fakes,
   Freefall.Client;
@@ -47,6 +47,14 @@ type
     procedure WaitGateHoldsUntilTheClockMoves;
     [Test]
     procedure SayAndErrorAreRecorded;
+    [Test]
+    procedure CaptureOnceFullScreenSendsBinaryAndMeta;
+    [Test]
+    procedure CaptureOnceRefusesWhenTheTargetWindowIsGone;
+    [Test]
+    procedure CaptureOnceGuardStopsOnAForeignFrame;
+    [Test]
+    procedure CaptureOnceBoundPublishesTheElementTable;
   end;
 
 implementation
@@ -54,30 +62,27 @@ implementation
 var
   GBrainId: Integer = 0;
 
-{ A zero target binding for the fakes with no target. }
-function ZeroTarget: TFFTargetBinding;
-begin
-  Result.Pid := 0;
-  Result.StartTime := 0;
-end;
-
 { Build the client over a fresh mem pair; AB is the brain side. AFab must
   stay alive in the caller (it owns the fake objects). }
 procedure MakeClient(out AClient: TFFClient; out AB: IFFTransport;
   out AFab: TFFFakeBackends; AMode: TFFMode; AConfirm: TFFConfirmPolicy;
-  const ABoundName: string = '');
+  const ABoundName: string = ''; AHasTarget: Boolean = False);
 var
   A: IFFTransport;
   Cfg: TFFClientConfig;
+  Target: TFFTargetBinding;
 begin
   FFMakeMemPair(A, AB);
-  AFab := FFMakeFakeBackends(False, ZeroTarget);
+  Target.Pid := 4242;
+  Target.StartTime := 777;
+  AFab := FFMakeFakeBackends(AHasTarget, Target);
   Cfg.Mode := AMode;
   Cfg.Confirm := AConfirm;
   Cfg.Platform := 'windows';
   Cfg.ClientName := '';
   Cfg.BoundName := ABoundName;
   Cfg.DriveConsent := False;
+  Cfg.Display := 1;
   AClient := TFFClient.Create(A, AFab.Backends, Cfg);
 end;
 
@@ -723,6 +728,299 @@ begin
     Assert.IsTrue(C.Said[0] = 'hello there');
     Assert.IsTrue(Length(C.BrainLog) = 1);
     Assert.IsTrue(C.BrainLog[0] = 'brain error stale_target: gone missing');
+  finally
+    C.Free;
+  end;
+end;
+
+{ ------- capture: CaptureOnce (stage 2) ------- }
+
+{ Unbound client: one full-screen capture goes out as a binary screen frame
+  plus a media.frame.meta without region or windows. }
+procedure TClientTests.CaptureOnceFullScreenSendsBinaryAndMeta;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Header: TFFMediaHeader;
+  Payload: TBytes;
+  I: Int64;
+  Scale: Double;
+  Arr: TJSONArray;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    Assert.IsTrue(C.CaptureOnce(Err), Err);
+    Assert.IsTrue(Err = '');
+
+    { Binary: the screen frame, seq 1, fixture jpeg bytes. }
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary frame');
+    Assert.IsTrue(FFSplitFrame(Msg.Bytes, Header, Payload), 'media header');
+    Assert.IsTrue(Header.Kind = Byte(mtScreenFrame), 'screen frame kind');
+    Assert.IsTrue(Header.Seq = 1, 'seq 1');
+    Assert.IsTrue(Length(Payload) = Length(FFFixtureFrameJpeg),
+      'payload is the fixture jpeg');
+
+    { Meta: full display size, scale 1, no region, no windows. }
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'media.frame.meta', 'meta event');
+      Assert.IsTrue(FFReadInt(Env.Data, 'seq', I) and (I = 1), 'seq 1');
+      Assert.IsTrue(FFReadInt(Env.Data, 'width', I) and (I = 1280), 'width');
+      Assert.IsTrue(FFReadInt(Env.Data, 'height', I) and (I = 800), 'height');
+      Assert.IsTrue(FFReadInt(Env.Data, 'display', I) and (I = 1), 'display');
+      Assert.IsTrue(FFReadNumber(Env.Data, 'scale', Scale) and (Scale = 1.0),
+        'scale 1');
+      Assert.IsTrue(not FFReadArray(Env.Data, 'region', Arr), 'no region');
+      Assert.IsTrue(not FFReadInt(Env.Data, 'windows', I), 'no windows');
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+{ Bound client whose binding owns no window: the private plan refuses and
+  says so in BrainLog; nothing is grabbed or sent. }
+procedure TClientTests.CaptureOnceRefusesWhenTheTargetWindowIsGone;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Binding: TFFTargetBinding;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, '', True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    { The fake shows a window of pid 4242; this binding owns none. }
+    Binding.Pid := 9999;
+    Binding.StartTime := 1;
+    C.Runner.Bind(Binding, 'ghost');
+
+    Assert.IsFalse(C.CaptureOnce(Err));
+    Assert.IsTrue(Err = '', 'a refusal is not a transport error');
+    Assert.IsTrue(Length(C.BrainLog) = 1, 'one refusal logged');
+    Assert.IsTrue(C.BrainLog[0] = 'no frame: NoTargetWindow', 'refusal text');
+    Assert.IsTrue(Fab.Capture.Grabs = 0, 'nothing was grabbed');
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue(R = rrTimeout, 'nothing reached the brain');
+  finally
+    C.Free;
+  end;
+end;
+
+{ Bound client, frame from the right pid but a reused start time: the guard
+  latches, capture stops, and the latch never releases. }
+procedure TClientTests.CaptureOnceGuardStopsOnAForeignFrame;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Binding: TFFTargetBinding;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, '', True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    Binding.Pid := 4242;
+    Binding.StartTime := 777;
+    C.Runner.Bind(Binding, 'demo app');
+    { The pid is alive but under a new start time: pid reuse. }
+    Fab.Probe.AddAlive(4242, 888);
+
+    Assert.IsFalse(C.CaptureOnce(Err));
+    Assert.IsTrue(Err = '');
+    Assert.IsTrue(Fab.Capture.Grabs = 1, 'the grab happened first');
+    Assert.IsTrue(Length(C.BrainLog) = 1, 'one stop logged');
+    Assert.IsTrue(C.BrainLog[0] =
+      'capture stopped: target exited or its pid was reused', 'stop text');
+    Assert.IsTrue(C.Guard <> nil);
+    Assert.IsTrue(C.Guard.Tripped, 'guard latched');
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue(R = rrTimeout, 'nothing reached the brain');
+
+    { The latch is permanent: no second attempt, no second log line. }
+    Assert.IsFalse(C.CaptureOnce(Err));
+    Assert.IsTrue(Length(C.BrainLog) = 1, 'still one stop logged');
+  finally
+    C.Free;
+  end;
+end;
+
+{ Bound client with a scripted tree: binary + meta (private crop) + the
+  numbered ax.elements table, then an unchanged re-send under t1. }
+procedure TClientTests.CaptureOnceBoundPublishesTheElementTable;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err, S, Tbl: string;
+  Env: TFFEnvelope;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Header: TFFMediaHeader;
+  Payload: TBytes;
+  Arr, EArr: TJSONArray;
+  El: TJSONObject;
+  Node: TFFAxNode;
+  Nodes: TArray<TFFAxNode>;
+  Binding: TFFTargetBinding;
+  I: Int64;
+  Present: Boolean;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, '', True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    Binding.Pid := 4242;
+    Binding.StartTime := 777;
+    C.Runner.Bind(Binding, 'demo app');
+
+    Node := Default(TFFAxNode);
+    Node.Role := 'button';
+    Node.Title := 'Save';
+    Node.Enabled := True;
+    Node.HasOwner := True;
+    Node.Owner := Binding;
+    Node.Rect[0] := 100;
+    Node.Rect[1] := 50;
+    Node.Rect[2] := 60;
+    Node.Rect[3] := 20;
+    SetLength(Nodes, 1);
+    Nodes[0] := Node;
+    Fab.Ax.TreeNodes := Nodes;
+
+    Assert.IsTrue(C.CaptureOnce(Err), Err);
+    Assert.IsTrue(Fab.Capture.Grabs = 1, 'one grab');
+
+    { Binary screen frame, seq 1. }
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary frame');
+    Assert.IsTrue(FFSplitFrame(Msg.Bytes, Header, Payload), 'media header');
+    Assert.IsTrue(Header.Seq = 1, 'seq 1');
+    Assert.IsTrue(Length(Payload) = Length(FFFixtureFrameJpeg), 'jpeg payload');
+
+    { Meta: private crop of window (100,100,800,500) plus the 8pt padding,
+      one window counted. }
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'media.frame.meta', 'meta event');
+      Assert.IsTrue(FFReadInt(Env.Data, 'seq', I) and (I = 1), 'seq 1');
+      Assert.IsTrue(FFReadArray(Env.Data, 'region', Arr), 'region present');
+      Assert.IsTrue(Arr.Count = 4, 'region has four numbers');
+      Assert.IsTrue(Arr.Items[0].ToJSON = '92', 'region x');
+      Assert.IsTrue(Arr.Items[1].ToJSON = '92', 'region y');
+      Assert.IsTrue(Arr.Items[2].ToJSON = '816', 'region w');
+      Assert.IsTrue(Arr.Items[3].ToJSON = '516', 'region h');
+      Assert.IsTrue(FFReadInt(Env.Data, 'windows', I) and (I = 1),
+        'one window counted');
+    finally
+      Env.Free;
+    end;
+
+    { ax.elements: table t1 with the single enabled button. }
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'ax.elements', 'ax elements event');
+      Assert.IsTrue(FFReadString(Env.Data, 'table', Tbl) and (Tbl = 't1'),
+        'table t1');
+      Assert.IsTrue(FFReadInt(Env.Data, 'frame_seq', I) and (I = 1),
+        'frame_seq 1');
+      Assert.IsTrue(FFReadArray(Env.Data, 'frame', Arr), 'frame present');
+      Assert.IsTrue(Arr.Items[0].ToJSON = '1280', 'frame width');
+      Assert.IsTrue(Arr.Items[1].ToJSON = '800', 'frame height');
+      Assert.IsTrue(FFReadArray(Env.Data, 'elements', EArr), 'elements');
+      Assert.IsTrue(EArr.Count = 1, 'one element');
+      El := EArr.Items[0] as TJSONObject;
+      Assert.IsTrue(FFReadInt(El, 'n', I) and (I = 1), 'n 1');
+      Assert.IsTrue(FFReadString(El, 'role', S) and (S = 'button'), 'role');
+      Assert.IsTrue(FFReadString(El, 'title', S) and (S = 'Save'), 'title');
+      Assert.IsTrue(FFReadInt(El, 'x', I) and (I = 100), 'x');
+      Assert.IsTrue(FFReadInt(El, 'y', I) and (I = 50), 'y');
+      Assert.IsTrue(FFReadInt(El, 'w', I) and (I = 60), 'w');
+      Assert.IsTrue(FFReadInt(El, 'h', I) and (I = 20), 'h');
+      Assert.IsFalse(FFReadBool(El, 'enabled', Present),
+        'enabled field absent when enabled');
+      Assert.IsFalse(FFReadBool(Env.Data, 'truncated', Present),
+        'no truncation flag');
+    finally
+      Env.Free;
+    end;
+
+    { Second identical capture: same tree, same frame -> unchanged under t1. }
+    Assert.IsTrue(C.CaptureOnce(Err), Err);
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary again');
+    Assert.IsTrue(FFSplitFrame(Msg.Bytes, Header, Payload), 'header again');
+    Assert.IsTrue(Header.Seq = 2, 'seq 2');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'media.frame.meta', 'meta again');
+    finally
+      Env.Free;
+    end;
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'ax.elements', 'ax elements again');
+      Assert.IsTrue(FFReadString(Env.Data, 'table', Tbl) and (Tbl = 't1'),
+        'same table name');
+      Assert.IsTrue(FFReadInt(Env.Data, 'frame_seq', I) and (I = 2),
+        'frame_seq 2');
+      Assert.IsTrue(FFReadBool(Env.Data, 'unchanged', Present) and Present,
+        'unchanged flag');
+      Assert.IsFalse(FFReadArray(Env.Data, 'elements', EArr),
+        'no element payload on the unchanged resend');
+      Assert.IsFalse(FFReadBool(Env.Data, 'truncated', Present),
+        'no truncation flag');
+    finally
+      Env.Free;
+    end;
   finally
     C.Free;
   end;

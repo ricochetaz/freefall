@@ -134,6 +134,21 @@ type
     HasCaptured: Boolean;
   end;
 
+  { ax.elements payload (protocol $defs/AXElements), mirroring the Rust
+    Option fields: a fresh table carries rows and no unchanged flag; a dedup
+    resend carries the last table name with Unchanged=True and no rows. }
+  TFFAxElementsMsg = record
+    Table: string;
+    FrameSeq: Cardinal;
+    Frame: TFFUInt2;
+    HasElements: Boolean;
+    Rows: TArray<TFFAxElement>;
+    HasTruncated: Boolean;
+    Truncated: Boolean;
+    HasUnchanged: Boolean;
+    Unchanged: Boolean;
+  end;
+
   TFFTaskUpdated = record
     TaskId: string;
     TaskIdIsNumber: Boolean;
@@ -217,6 +232,13 @@ procedure FFWriteConfirmReply(Data: TJSONObject; const ConfirmId: string;
 procedure FFWriteTaskAction(Data: TJSONObject; const TaskId: string;
   AIsNumber: Boolean);
 procedure FFWriteFrameMeta(Data: TJSONObject; const AMeta: TFFFrameMeta);
+{ Fill an elements array with one AXElement object per row (protocol
+  $defs/AXElement): role and x/y/w/h always, the optional strings and the
+  disabled-only enabled flag only when set. }
+procedure FFAppendAxElements(Arr: TJSONArray;
+  const Rows: TArray<TFFAxElement>);
+procedure FFWriteAxElements(Data: TJSONObject;
+  const AMsg: TFFAxElementsMsg);
 procedure FFWriteClientState(Data: TJSONObject; const AState: TFFClientState);
 
 { Readers: validate first, then fetch. All return False on a bad payload. }
@@ -550,6 +572,61 @@ begin
     Data.AddPair(TJSONPair.Create('windows', FFNumber(Int64(AMeta.Windows))));
   if AMeta.HasCaptured then
     Data.AddPair(TJSONPair.Create('captured', FFNumber(AMeta.Captured)));
+end;
+
+procedure FFAppendAxElements(Arr: TJSONArray; const Rows: TArray<TFFAxElement>);
+var
+  I: Integer;
+  El: TJSONObject;
+begin
+  for I := 0 to High(Rows) do
+  begin
+    El := TJSONObject.Create;
+    if Rows[I].HasN then
+      El.AddPair('n', FFNumber(Int64(Rows[I].N)));
+    El.AddPair('role', Rows[I].Role);
+    if Rows[I].HasTitle then
+      El.AddPair('title', Rows[I].Title);
+    if Rows[I].HasLabel then
+      El.AddPair('label', Rows[I].LabelName);
+    if Rows[I].HasPlaceholder then
+      El.AddPair('placeholder', Rows[I].Placeholder);
+    if Rows[I].HasId then
+      El.AddPair('id', Rows[I].Id);
+    if Rows[I].HasValue then
+      El.AddPair('value', Rows[I].Value);
+    if Rows[I].HasEnabled then
+      El.AddPair('enabled', TJSONBool.Create(Rows[I].Enabled));
+    El.AddPair(TJSONPair.Create('x', FFNumber(Rows[I].X)));
+    El.AddPair(TJSONPair.Create('y', FFNumber(Rows[I].Y)));
+    El.AddPair(TJSONPair.Create('w', FFNumber(Rows[I].W)));
+    El.AddPair(TJSONPair.Create('h', FFNumber(Rows[I].H)));
+    Arr.Add(El);
+  end;
+end;
+
+procedure FFWriteAxElements(Data: TJSONObject; const AMsg: TFFAxElementsMsg);
+var
+  Arr: TJSONArray;
+begin
+  Data.AddPair(TJSONPair.Create('table', AMsg.Table));
+  Data.AddPair(TJSONPair.Create('frame_seq', FFNumber(Int64(AMsg.FrameSeq))));
+  Arr := TJSONArray.Create;
+  Arr.AddElement(FFNumber(Int64(AMsg.Frame[0])));
+  Arr.AddElement(FFNumber(Int64(AMsg.Frame[1])));
+  FFWriteArray(Data, 'frame', Arr);
+  if AMsg.HasElements then
+  begin
+    Arr := TJSONArray.Create;
+    FFAppendAxElements(Arr, AMsg.Rows);
+    FFWriteArray(Data, 'elements', Arr);
+    if AMsg.HasTruncated then
+      Data.AddPair(TJSONPair.Create('truncated',
+        TJSONBool.Create(AMsg.Truncated)));
+  end;
+  if AMsg.HasUnchanged then
+    Data.AddPair(TJSONPair.Create('unchanged',
+      TJSONBool.Create(AMsg.Unchanged)));
 end;
 
 procedure FFWriteClientState(Data: TJSONObject; const AState: TFFClientState);

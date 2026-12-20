@@ -15,6 +15,7 @@ uses
   System.SysUtils, System.Generics.Collections, System.Json,
   Freefall.Protocol.Types, Freefall.Protocol.Json,
   Freefall.Protocol.Schema, Freefall.Protocol.Envelope,
+  Freefall.Protocol.Media, Freefall.Privacy,
   Freefall.Transport, Freefall.Session, Freefall.Safety,
   Freefall.Runner, Freefall.Backend;
 
@@ -28,6 +29,8 @@ const
   FFEventInputNack = 'computer.input.nack';
   FFEventConfirmReply = 'confirm.reply';
   FFEventAxResult = 'ax.result';
+  FFEventFrameMeta = 'media.frame.meta';
+  FFEventAxElements = 'ax.elements';
 
 type
   { One client's startup settings. BoundName '' means full-screen (no bound
@@ -39,6 +42,8 @@ type
     ClientName: string;  { '' -> FF_CLIENT_NAME }
     BoundName: string;   { '' -> full screen, else the Private target app }
     DriveConsent: Boolean;
+    { The display captures run on. 0 -> the first display the backend lists. }
+    Display: Cardinal;
   end;
 
   { Clock seam: seconds. Tests inject a deterministic function; the default
@@ -59,6 +64,12 @@ type
     FBrainLog: TArray<string>;
     FFinished: TList<TFFCommandResult>;
     FPending: TArray<TFFUserEvent>;
+    FSeq: Cardinal;
+    FGuard: TFFFrameGuard;
+    FGuardBound: Boolean;
+    FLastRows: TArray<TFFAxElement>;
+    FLastSize: TFFUInt2;
+    FHasLastFrame: Boolean;
     function NowSec: Double;
     function GetStopped: Boolean;
     function GetQueueCount: Integer;
@@ -68,6 +79,8 @@ type
       out AErr: string): Boolean;
     function SendResults(out AErr: string): Boolean;
     function SendNack(const AInterrupt: TFFUserInterrupt;
+      out AErr: string): Boolean;
+    function SendAxElements(const AMsg: TFFAxElementsMsg;
       out AErr: string): Boolean;
     function RunQueue(out AErr: string): Boolean;
     function HandleOne(const AEnv: TFFEnvelope; out AErr: string): Boolean;
@@ -93,11 +106,21 @@ type
       these; tests inject them directly). }
     procedure InjectUserEvent(const AEvent: TFFUserEvent);
 
+    { Grab one frame and send it with its metadata (session::capture_once):
+      refresh the layout, plan, grab, guard, bump seq, send the binary, the
+      media.frame.meta, and - when bound - the ax.elements table. Stops
+      silently (False, no error) when the session is stopped, the guard has
+      latched, or the plan refuses the target. AErr only carries transport,
+      grab and serialization failures. }
+    function CaptureOnce(out AErr: string): Boolean;
+
     property Session: string read FSession;
     property HasSession: Boolean read FHasSession;
     property Mode: TFFMode read FCfg.Mode;
+    property Display: Cardinal read FCfg.Display;
     property Stopped: Boolean read GetStopped;
     property QueueCount: Integer read GetQueueCount;
+    property Guard: TFFFrameGuard read FGuard;
     property Clock: TFFNowFunc read FNowFn write FNowFn;
     property Said: TArray<string> read FSaid;
     property BrainLog: TArray<string> read FBrainLog;
@@ -131,11 +154,17 @@ begin
   SetLength(FBrainLog, 0);
   FFinished := TList<TFFCommandResult>.Create;
   SetLength(FPending, 0);
+  FSeq := 0;
+  FGuard := nil;
+  FGuardBound := False;
+  SetLength(FLastRows, 0);
+  FHasLastFrame := False;
 end;
 
 destructor TFFClient.Destroy;
 begin
   FFinished.Free;
+  FGuard.Free;
   FRunner.Free;
   inherited;
 end;
@@ -240,6 +269,172 @@ begin
   Data := TJSONObject.Create;
   FFWriteInputNack(Data, AInterrupt.Scope, Ids, AInterrupt.Released);
   Result := SendFrame(FFEventInputNack, Data, AErr);
+end;
+
+function TFFClient.SendAxElements(const AMsg: TFFAxElementsMsg;
+  out AErr: string): Boolean;
+var
+  Data: TJSONObject;
+begin
+  Data := TJSONObject.Create;
+  FFWriteAxElements(Data, AMsg);
+  Result := SendFrame(FFEventAxElements, Data, AErr);
+end;
+
+{ session::capture_once: one frame end to end - layout refresh, plan, grab,
+  guard, binary send, media.frame.meta, and the ax.elements table when bound. }
+function TFFClient.CaptureOnce(out AErr: string): Boolean;
+var
+  Inv: string;
+  Display: Cardinal;
+  Bound: Boolean;
+  CapturedAt: Double;
+  Bounds: TFFRect4;
+  Plan: TFFCapturePlan;
+  Refusal: string;
+  Frame: TFFFrame;
+  GrabErr: string;
+  Size: TFFUInt2;
+  Meta: TFFFrameMeta;
+  Msg: TFFAxElementsMsg;
+  TableName: string;
+  Elements: TArray<TFFAxElement>;
+  Unchanged, Truncated: Boolean;
+  Data: TJSONObject;
+  Header: TFFMediaHeader;
+  Bytes: TBytes;
+  Roots: TArray<TFFAxNode>;
+begin
+  AErr := '';
+  Result := False;
+  if Stopped then
+    Exit;
+  if (FGuard <> nil) and FGuard.Tripped then
+    Exit;
+
+  FBackends.Capture.Refresh;
+
+  Bound := FRunner.HasBound;
+  Display := FCfg.Display;
+  if (Display = 0) and (Length(FBackends.Capture.Displays) > 0) then
+    Display := FBackends.Capture.Displays[0].Id;
+  if not FBackends.Capture.DisplayBounds(Display, Bounds) then
+  begin
+    AErr := 'unknown display';
+    Exit;
+  end;
+
+  if not FFPlanCapture(Bound, FRunner.Bound, Bounds,
+    FBackends.Capture.Windows, Plan, Refusal) then
+  begin
+    AddBrainLog('no frame: ' + Refusal);
+    Exit;
+  end;
+
+  { Commands run in this same loop, so every input acknowledged so far was
+    posted before this instant and none during the grab. }
+  CapturedAt := NowSec;
+  if not FBackends.Capture.Grab(Display, Plan, Frame, GrabErr) then
+  begin
+    AErr := GrabErr;
+    Exit;
+  end;
+
+  if (FGuard = nil) or ((not FGuard.Tripped) and (FGuardBound <> Bound)) then
+  begin
+    FGuard.Free;
+    FGuard := TFFFrameGuard.Create(Bound, FRunner.Bound);
+    FGuardBound := Bound;
+  end;
+  if not FGuard.Allow(Frame.HasOwner, Frame.Owner, FBackends.Probe) then
+  begin
+    AddBrainLog('capture stopped: ' + FGuard.Reason);
+    Exit;
+  end;
+
+  Inc(FSeq);
+  Size[0] := Frame.Width;
+  Size[1] := Frame.Height;
+
+  Header.Kind := MediaKindToByte(mtScreenFrame);
+  Header.Ts := NowSec;
+  Header.Seq := FSeq;
+  Bytes := FFFrame(Header.Kind, Header, Frame.Jpeg);
+  if not FTransport.SendBinary(Bytes, GrabErr) then
+  begin
+    AErr := GrabErr;
+    Exit;
+  end;
+
+  Meta := Default(TFFFrameMeta);
+  Meta.Seq := FSeq;
+  Meta.Width := Integer(Frame.Width);
+  Meta.HasWidth := True;
+  Meta.Height := Integer(Frame.Height);
+  Meta.HasHeight := True;
+  Meta.Display := Display;
+  Meta.HasDisplay := True;
+  Meta.Scale := Frame.Width / Plan.Region[2];
+  Meta.HasScale := True;
+  if Plan.HasKeep then
+  begin
+    SetLength(Meta.Region, 4);
+    Meta.Region[0] := Plan.Region[0];
+    Meta.Region[1] := Plan.Region[1];
+    Meta.Region[2] := Plan.Region[2];
+    Meta.Region[3] := Plan.Region[3];
+  end;
+  if Plan.HasWindows then
+  begin
+    Meta.HasWindows := True;
+    Meta.Windows := Integer(Plan.Windows);
+  end;
+  Meta.Captured := CapturedAt;
+  Meta.HasCaptured := True;
+  Data := TJSONObject.Create;
+  FFWriteFrameMeta(Data, Meta);
+  if not SendFrame(FFEventFrameMeta, Data, Inv) then
+    Exit;
+
+  FLastSize := Size;
+  FHasLastFrame := True;
+
+  if Bound then
+  begin
+    { Runner.PublishFrame reads the tree itself and dedups the table; the
+      roots are left empty and its outputs frame the ax.elements message. }
+    SetLength(Roots, 0);
+    if not FRunner.PublishFrame(FSeq, Plan.Region, Size, Roots, TableName,
+      Elements, Unchanged, Truncated, Inv) then
+    begin
+      AErr := Inv;
+      Exit;
+    end;
+    FLastRows := Elements;
+    Msg := Default(TFFAxElementsMsg);
+    Msg.Table := TableName;
+    Msg.FrameSeq := FSeq;
+    Msg.Frame[0] := Size[0];
+    Msg.Frame[1] := Size[1];
+    if Unchanged then
+    begin
+      Msg.HasUnchanged := True;
+      Msg.Unchanged := True;
+    end
+    else
+    begin
+      Msg.HasElements := True;
+      Msg.Rows := Elements;
+      if Truncated then
+      begin
+        Msg.HasTruncated := True;
+        Msg.Truncated := True;
+      end;
+    end;
+    if not SendAxElements(Msg, Inv) then
+      Exit;
+  end;
+  Result := True;
 end;
 
 { run_queue: poll the user first, then run the head command until a wait
@@ -354,17 +549,27 @@ begin
   else if ET = 'ax.query' then
   begin
     { Only the bound target's elements; without one, nothing (no other app
-      is read). The full element table lands with the capture stage, so the
-      answer carries an empty list for now; the app name appears only for a
-      privately bound session. }
+      is read). The rows answer the last published table (session.rs reads a
+      fresh tree over the last frame mapping; the published rows are the same
+      table). The app name appears only for a privately bound session. }
     if FFCheckObject('AXQuery', AEnv.Data, CheckErr) then
       if FFReadString(AEnv.Data, 'query_id', QId) then
       begin
         Data := TJSONObject.Create;
         FFWriteString(Data, 'query_id', QId);
         Elems := TJSONArray.Create;
+        if (FCfg.BoundName <> '') and FHasLastFrame then
+          FFAppendAxElements(Elems, FLastRows);
         FFWriteArray(Data, 'elements', Elems);
         Elems.Free;
+        if (FCfg.BoundName <> '') and FHasLastFrame then
+        begin
+          Elems := TJSONArray.Create;
+          Elems.AddElement(FFNumber(Int64(FLastSize[0])));
+          Elems.AddElement(FFNumber(Int64(FLastSize[1])));
+          FFWriteArray(Data, 'frame', Elems);
+          Elems.Free;
+        end;
         if FCfg.BoundName <> '' then
           FFWriteString(Data, 'app', FCfg.BoundName);
         if not SendFrame(FFEventAxResult, Data, AErr) then
