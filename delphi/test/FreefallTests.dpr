@@ -23,7 +23,9 @@ uses
   Test.Background,
   Test.Runner,
   Test.Safety,
-  Test.Client;
+  Test.Client,
+  Test.Settings,
+  Test.Credentials;
 
 var
   Runner: ITestRunner;
@@ -51,6 +53,8 @@ begin
     TDUnitX.RegisterTestFixture(TRunnerTests);
   TDUnitX.RegisterTestFixture(TSafetyTests);
     TDUnitX.RegisterTestFixture(TClientTests);
+    TDUnitX.RegisterTestFixture(TSettingsTests);
+    TDUnitX.RegisterTestFixture(TCredentialTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;
