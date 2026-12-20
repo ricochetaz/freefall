@@ -27,6 +27,7 @@ const
   FFErrNoTargetApp = 'no_target_app';
   FFErrOffTargetApp = 'off_target_app';
   FFErrStoppedByUser = 'bad_command: stopped by the user';
+  FFErrInterruptedByUser = 'bad_command: interrupted by the user';
   FFErrGuideNeverActs = 'bad_command: guide mode never acts';
   FFErrDriveNeedsConsent = 'bad_command: drive needs consent';
   FFErrCannotOpenApp = 'bad_command: this client cannot open apps or folders yet';

@@ -15,7 +15,7 @@ uses
   System.SysUtils, System.Generics.Collections,
   Freefall.Protocol.Types, Freefall.Protocol.Envelope,
   Freefall.Lines, Freefall.Plan,
-  Freefall.Session, Freefall.Privacy, Freefall.Backend;
+  Freefall.Session, Freefall.Privacy, Freefall.Backend, Freefall.Safety;
 
 const
   FFKeepFrames = 16;
@@ -32,6 +32,16 @@ type
   TFFTableEntry = record
     Name: string;
     Rows: TArray<TFFAxElement>;
+  end;
+
+  { What a user event took away, mirroring the InputNack the Rust session
+    sends on a takeover or a kill: the nack scope, the drained command ids,
+    the released held names and the failed results to report for them. }
+  TFFUserInterrupt = record
+    Scope: TFFNackScope;
+    CmdIds: TArray<string>;
+    Released: TFFStringArray;
+    Failed: TArray<TFFCommandResult>;
   end;
 
   { Runs brain commands against the input and accessibility backends.
@@ -55,6 +65,10 @@ type
     FTableSerial: Cardinal;
     FRefusalCmd: string;
     FRefusalHint: string;
+    FFQueue: TList<TFFWireCommand>;
+    FArbiter: TFFInputArbiter;
+    FWake: Double;
+    FHasWake: Boolean;
     function FindFrame(ASeq: Cardinal; out AMapping: TFFMapping): Boolean;
     function FindTable(const AName: string;
       out ARows: TArray<TFFAxElement>): Boolean;
@@ -97,6 +111,24 @@ type
       computer.command.results reports it. ANow is the frame clock (at). }
     procedure RunCommand(const ACmd: TFFWireCommand; ANow: Double;
       out ARes: TFFCommandResult);
+    { ---- the session queue and the safety wiring (session.rs) ---- }
+    { Append a command to the queue run_queue drains, oldest first. }
+    procedure Enqueue(const ACmd: TFFWireCommand);
+    function QueueCount: Integer;
+    { A `wait` at the head of the queue is pending until its deadline. }
+    property WakePending: Boolean read FHasWake;
+    procedure ClearWake;
+    { Let go of everything the agent holds, as a stop does; returns the names. }
+    procedure ReleaseInput(out AReleased: TFFStringArray);
+    { Feed one user-input event (session::on_user_event). Returns the decision;
+      AInterrupt carries the nack scope, the drained ids, the released names and
+      the failed results when the decision is not Ignore. }
+    function OnUserEvent(const AEvent: TFFUserEvent; ANow: Double;
+      out AInterrupt: TFFUserInterrupt): TFFDecision;
+    { Feed a batch of events (session::poll_user over a supplied monitor): the
+      strongest decision wins; AInterrupts collects each nack in order. }
+    function PollUser(const AEvents: TArray<TFFUserEvent>; ANow: Double;
+      out AInterrupts: TArray<TFFUserInterrupt>): TFFDecision;
   end;
 
 implementation
@@ -156,12 +188,18 @@ begin
   FPlatform := APlatform;
   FFrames := TList<TFFFrameEntry>.Create;
   FTables := TList<TFFTableEntry>.Create;
+  FFQueue := TList<TFFWireCommand>.Create;
+  FArbiter := TFFInputArbiter.Create;
+  FWake := 0;
+  FHasWake := False;
 end;
 
 destructor TFFRunner.Destroy;
 begin
   FFrames.Free;
   FTables.Free;
+  FFQueue.Free;
+  FArbiter.Free;
   inherited;
 end;
 
@@ -596,6 +634,112 @@ begin
     ARes.HasError := True;
     ARes.Error := PostErr;
   end;
+end;
+
+procedure TFFRunner.Enqueue(const ACmd: TFFWireCommand);
+begin
+  FFQueue.Add(ACmd);
+end;
+
+function TFFRunner.QueueCount: Integer;
+begin
+  Result := FFQueue.Count;
+end;
+
+procedure TFFRunner.ClearWake;
+begin
+  FHasWake := False;
+  FWake := 0;
+end;
+
+procedure TFFRunner.ReleaseInput(out AReleased: TFFStringArray);
+var
+  Err: string;
+begin
+  SetLength(AReleased, 0);
+  if FFModePostsNothing(FMode) then
+    Exit;
+  { A release failure is logged, never fatal: nothing counts as released. }
+  if not FInput.LetGo(AReleased, Err) then
+    SetLength(AReleased, 0);
+end;
+
+function TFFRunner.OnUserEvent(const AEvent: TFFUserEvent; ANow: Double;
+  out AInterrupt: TFFUserInterrupt): TFFDecision;
+var
+  Interrupts: Boolean;
+  Busy: Boolean;
+  Held: TFFStringArray;
+  I: Integer;
+  Res: TFFCommandResult;
+begin
+  AInterrupt.Scope := nsUserInput;
+  SetLength(AInterrupt.CmdIds, 0);
+  SetLength(AInterrupt.Released, 0);
+  SetLength(AInterrupt.Failed, 0);
+
+  { Takeover applies outside background/guide, and only while commands are in
+    flight or the agent holds a key or button. Esc twice applies in every mode. }
+  Interrupts := (FMode <> fmBackground) and (FMode <> fmGuide);
+  Held := FInput.HeldNames;
+  Busy := Interrupts and ((FFQueue.Count > 0) or (Length(Held) > 0));
+  Result := FArbiter.Observe(AEvent, Busy);
+  if Result = ddIgnore then
+    Exit;
+
+  if Result = ddKillAll then
+  begin
+    FStopped := True;
+    AInterrupt.Scope := nsEscape;
+  end
+  else
+    AInterrupt.Scope := nsUserInput;
+
+  { Let go of whatever the agent holds, drop any pending wait, and drain the
+    queue: every command left behind fails as interrupted by the user. }
+  ReleaseInput(AInterrupt.Released);
+  FHasWake := False;
+  FWake := 0;
+  SetLength(AInterrupt.CmdIds, FFQueue.Count);
+  SetLength(AInterrupt.Failed, FFQueue.Count);
+  for I := 0 to FFQueue.Count - 1 do
+  begin
+    AInterrupt.CmdIds[I] := FFQueue[I].CmdId;
+    Res := Default(TFFCommandResult);
+    Res.CmdId := FFQueue[I].CmdId;
+    Res.Ok := False;
+    Res.At := ANow;
+    Res.HasError := True;
+    Res.Error := FFErrInterruptedByUser;
+    AInterrupt.Failed[I] := Res;
+  end;
+  FFQueue.Clear;
+end;
+
+function TFFRunner.PollUser(const AEvents: TArray<TFFUserEvent>;
+  ANow: Double; out AInterrupts: TArray<TFFUserInterrupt>): TFFDecision;
+var
+  Strongest: TFFDecision;
+  I: Integer;
+  D: TFFDecision;
+  Intr: TFFUserInterrupt;
+begin
+  SetLength(AInterrupts, 0);
+  Strongest := ddIgnore;
+  for I := 0 to High(AEvents) do
+  begin
+    D := OnUserEvent(AEvents[I], ANow, Intr);
+    if D <> ddIgnore then
+    begin
+      SetLength(AInterrupts, Length(AInterrupts) + 1);
+      AInterrupts[High(AInterrupts)] := Intr;
+      if D = ddKillAll then
+        Strongest := ddKillAll
+      else if Strongest = ddIgnore then
+        Strongest := ddInterrupt;
+    end;
+  end;
+  Result := Strongest;
 end;
 
 end.

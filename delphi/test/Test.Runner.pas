@@ -39,13 +39,30 @@ type
     [Test] procedure StoppedRunnerRefusesEveryCommand;
     [Test] procedure OffTargetPostRecordsThePointerRefusalHint;
     [Test] procedure OffTargetPostRecordsTheKeyboardRefusalHint;
+    [Test] procedure QueuedCommandIsInterruptedByUserInput;
+    [Test] procedure DoubleEscapeKillsTheSessionAndDrainsTheQueue;
+    [Test] procedure BackgroundModeIgnoresUserInputButEscStillKills;
+    [Test] procedure HeldInputMakesTheAgentBusyAndIsReleasedOnInterrupt;
+    [Test] procedure AgentTaggedInputNeverInterruptsTheQueue;
+    [Test] procedure PollUserReturnsTheStrongestDecision;
   end;
 
 implementation
 
 uses
   System.SysUtils, Freefall.Protocol.Envelope, Freefall.Backend.Fakes,
-  Freefall.Runner, Freefall.Session;
+  Freefall.Runner, Freefall.Session, Freefall.Safety;
+
+function MakeUserEvent(AKind: TFFUserEventKind; ATag: Int64;
+  AT: Double): TFFUserEvent;
+var
+  E: TFFUserEvent;
+begin
+  E.Kind := AKind;
+  E.Tag := ATag;
+  E.At := AT;
+  Result := E;
+end;
 
 function MakeBinding(const APid: Cardinal; const AStart: UInt64): TFFTargetBinding;
 var
@@ -455,6 +472,215 @@ begin
     Assert.AreEqual('off_target_window', Res.Error);
     Assert.AreEqual('c-keys', Runner.RefusalCmd);
     Assert.AreEqual(FFKeyboardRefusalHint, Runner.RefusalHint);
+  finally
+    Runner.Free;
+  end;
+end;
+
+{ ---- session queue and the safety wiring (session.rs poll_user / on_user_event) ---- }
+
+procedure TRunnerTests.QueuedCommandIsInterruptedByUserInput;
+var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
+  Cmd: TFFWireCommand;
+  Decision: TFFDecision;
+  Intr: TFFUserInterrupt;
+begin
+  Runner := MakeRunner(fmDryRun, False, Rig, TableName);
+  try
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c1';
+    Cmd.Line := 'click 10 10';
+    Runner.Enqueue(Cmd);
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c2';
+    Cmd.Line := 'type "hi"';
+    Runner.Enqueue(Cmd);
+    Assert.IsTrue(Runner.QueueCount = 2);
+
+    { a queued command makes the agent busy, so user input interrupts it }
+    Decision := Runner.OnUserEvent(MakeUserEvent(ukekKeyDown, 0, 0.0), 5.0, Intr);
+    Assert.IsTrue(Decision = ddInterrupt);
+    Assert.IsTrue(Intr.Scope = nsUserInput);
+    Assert.IsTrue(Length(Intr.CmdIds) = 2);
+    Assert.AreEqual('c1', Intr.CmdIds[0]);
+    Assert.AreEqual('c2', Intr.CmdIds[1]);
+    Assert.IsTrue(Length(Intr.Failed) = 2);
+    Assert.AreEqual('c1', Intr.Failed[0].CmdId);
+    Assert.IsFalse(Intr.Failed[0].Ok);
+    Assert.IsTrue(Intr.Failed[0].HasError);
+    Assert.AreEqual(FFErrInterruptedByUser, Intr.Failed[0].Error);
+    Assert.IsTrue(Runner.QueueCount = 0);
+    Assert.IsFalse(Runner.Stopped);
+    { dry-run posts nothing, so nothing was held and released }
+    Assert.IsTrue(Length(Intr.Released) = 0);
+  finally
+    Runner.Free;
+  end;
+end;
+
+procedure TRunnerTests.DoubleEscapeKillsTheSessionAndDrainsTheQueue;
+var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
+  Cmd: TFFWireCommand;
+  Decision: TFFDecision;
+  Intr: TFFUserInterrupt;
+begin
+  Runner := MakeRunner(fmDryRun, False, Rig, TableName);
+  try
+    { open the Escape window with an empty queue: the first Esc is ignored }
+    Decision := Runner.OnUserEvent(MakeUserEvent(ukekKeyDownEscape, 0, 0.0), 5.0, Intr);
+    Assert.IsTrue(Decision = ddIgnore);
+
+    { queue a command, then the second Esc within the window kills and drains }
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c1';
+    Cmd.Line := 'click 10 10';
+    Runner.Enqueue(Cmd);
+
+    Decision := Runner.OnUserEvent(MakeUserEvent(ukekKeyDownEscape, 0, 0.5), 5.0, Intr);
+    Assert.IsTrue(Decision = ddKillAll);
+    Assert.IsTrue(Runner.Stopped);
+    Assert.IsTrue(Intr.Scope = nsEscape);
+    Assert.IsTrue(Length(Intr.CmdIds) = 1);
+    Assert.AreEqual('c1', Intr.CmdIds[0]);
+    Assert.IsTrue(Length(Intr.Failed) = 1);
+    Assert.AreEqual(FFErrInterruptedByUser, Intr.Failed[0].Error);
+    Assert.IsTrue(Runner.QueueCount = 0);
+  finally
+    Runner.Free;
+  end;
+end;
+
+procedure TRunnerTests.BackgroundModeIgnoresUserInputButEscStillKills;
+var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
+  Cmd: TFFWireCommand;
+  Decision: TFFDecision;
+  Intr: TFFUserInterrupt;
+begin
+  Runner := MakeRunner(fmBackground, False, Rig, TableName);
+  try
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c1';
+    Cmd.Line := 'click 10 10';
+    Runner.Enqueue(Cmd);
+
+    { background never interrupts on ordinary input, even with a queued command }
+    Decision := Runner.OnUserEvent(MakeUserEvent(ukekKeyDown, 0, 0.0), 5.0, Intr);
+    Assert.IsTrue(Decision = ddIgnore);
+    Assert.IsTrue(Runner.QueueCount = 1);
+    Assert.IsFalse(Runner.Stopped);
+
+    { but Esc twice still kills in every mode }
+    Decision := Runner.OnUserEvent(MakeUserEvent(ukekKeyDownEscape, 0, 0.0), 5.0, Intr);
+    Assert.IsTrue(Decision = ddIgnore);
+    Decision := Runner.OnUserEvent(MakeUserEvent(ukekKeyDownEscape, 0, 0.5), 5.0, Intr);
+    Assert.IsTrue(Decision = ddKillAll);
+    Assert.IsTrue(Runner.Stopped);
+    Assert.IsTrue(Intr.Scope = nsEscape);
+  finally
+    Runner.Free;
+  end;
+end;
+
+procedure TRunnerTests.HeldInputMakesTheAgentBusyAndIsReleasedOnInterrupt;
+var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
+  Cmd: TFFWireCommand;
+  Res: TFFCommandResult;
+  Decision: TFFDecision;
+  Intr: TFFUserInterrupt;
+begin
+  Runner := MakeRunner(fmDrive, True, Rig, TableName);
+  try
+    { hold a key so the agent is busy holding input }
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c-hold';
+    Cmd.Line := 'hold ctrl';
+    Cmd.HasSeq := True;
+    Cmd.Seq := 1;
+    Runner.RunCommand(Cmd, 1.0, Res);
+    Assert.IsTrue(Res.Ok);
+    Assert.IsTrue(Length(Rig.Input.HeldNames) = 1);
+
+    { the queue is empty, but the held key makes the agent busy }
+    Decision := Runner.OnUserEvent(MakeUserEvent(ukekKeyDown, 0, 0.0), 5.0, Intr);
+    Assert.IsTrue(Decision = ddInterrupt);
+    Assert.IsTrue(Intr.Scope = nsUserInput);
+    Assert.IsTrue(Length(Intr.CmdIds) = 0);
+    Assert.IsTrue(Length(Intr.Released) = 1);
+    Assert.AreEqual('ctrl', Intr.Released[0]);
+    Assert.IsTrue(Length(Rig.Input.HeldNames) = 0);
+  finally
+    Runner.Free;
+  end;
+end;
+
+procedure TRunnerTests.AgentTaggedInputNeverInterruptsTheQueue;
+var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
+  Cmd: TFFWireCommand;
+  Decision: TFFDecision;
+  Intr: TFFUserInterrupt;
+begin
+  Runner := MakeRunner(fmDryRun, False, Rig, TableName);
+  try
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c1';
+    Cmd.Line := 'click 10 10';
+    Runner.Enqueue(Cmd);
+
+    { the agent's own tagged input is never an interruption, busy or not }
+    Decision := Runner.OnUserEvent(
+      MakeUserEvent(ukekKeyDown, FFEventTag, 0.0), 5.0, Intr);
+    Assert.IsTrue(Decision = ddIgnore);
+    Assert.IsTrue(Runner.QueueCount = 1);
+    Assert.IsFalse(Runner.Stopped);
+  finally
+    Runner.Free;
+  end;
+end;
+
+procedure TRunnerTests.PollUserReturnsTheStrongestDecision;
+var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName: string;
+  Cmd: TFFWireCommand;
+  Events: TArray<TFFUserEvent>;
+  Interrupts: TArray<TFFUserInterrupt>;
+  Decision: TFFDecision;
+begin
+  Runner := MakeRunner(fmDrive, True, Rig, TableName);
+  try
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c1';
+    Cmd.Line := 'click 10 10';
+    Runner.Enqueue(Cmd);
+
+    SetLength(Events, 3);
+    Events[0] := MakeUserEvent(ukekKeyDown, 0, 0.0);
+    Events[1] := MakeUserEvent(ukekKeyDownEscape, 0, 1.0);
+    Events[2] := MakeUserEvent(ukekKeyDownEscape, 0, 1.5);
+
+    { keydown interrupts and drains the queue; Esc x2 then kills }
+    Decision := Runner.PollUser(Events, 5.0, Interrupts);
+    Assert.IsTrue(Decision = ddKillAll);
+    Assert.IsTrue(Runner.Stopped);
+    Assert.IsTrue(Length(Interrupts) = 2);
+    Assert.IsTrue(Interrupts[0].Scope = nsUserInput);
+    Assert.IsTrue(Interrupts[1].Scope = nsEscape);
   finally
     Runner.Free;
   end;
