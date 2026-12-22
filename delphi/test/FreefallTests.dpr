@@ -29,7 +29,8 @@ uses
   Test.BrainProcess,
   Test.ConfirmFlow,
   Test.Onboarding,
-  Test.TaskBook;
+  Test.TaskBook,
+  Test.Buddy;
 
 var
   Runner: ITestRunner;
@@ -63,6 +64,7 @@ begin
     TDUnitX.RegisterTestFixture(TConfirmFlowTests);
     TDUnitX.RegisterTestFixture(TOnboardingTests);
     TDUnitX.RegisterTestFixture(TTaskBookTests);
+    TDUnitX.RegisterTestFixture(TBuddyTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;
