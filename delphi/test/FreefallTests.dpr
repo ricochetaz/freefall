@@ -25,7 +25,10 @@ uses
   Test.Safety,
   Test.Client,
   Test.Settings,
-  Test.Credentials;
+  Test.Credentials,
+  Test.BrainProcess,
+  Test.ConfirmFlow,
+  Test.Onboarding;
 
 var
   Runner: ITestRunner;
@@ -55,6 +58,9 @@ begin
     TDUnitX.RegisterTestFixture(TClientTests);
     TDUnitX.RegisterTestFixture(TSettingsTests);
     TDUnitX.RegisterTestFixture(TCredentialTests);
+    TDUnitX.RegisterTestFixture(TBrainProcessTests);
+    TDUnitX.RegisterTestFixture(TConfirmFlowTests);
+    TDUnitX.RegisterTestFixture(TOnboardingTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;

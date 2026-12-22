@@ -29,6 +29,8 @@ type
     [Test]
     procedure ParseRejectsABadDriveConsent;
     [Test]
+    procedure ParseHandlesTheOnboardingStepWord;
+    [Test]
     procedure ParseAcceptsCommentsLfAndWhitespace;
     [Test]
     procedure FileHelpersRoundTripAndLoadTheMissingFileAsDefaults;
@@ -52,6 +54,7 @@ begin
   Assert.IsTrue(S.Model = '', 'model empty');
   Assert.IsTrue(S.Python = '', 'python empty');
   Assert.IsTrue(not S.DriveConsent, 'drive consent starts off');
+  Assert.IsTrue(S.OnboardingStep = '', 'onboarding not started');
 end;
 
 procedure TSettingsTests.FormatThenParseRoundTrips;
@@ -67,6 +70,7 @@ begin
   S.Decider := 'local';
   S.Python := 'C:\tools\py\python.exe';
   S.DriveConsent := True;
+  S.OnboardingStep := 'permissions';
   Assert.IsTrue(FFParseSettings(FFFormatSettings(S), Back, Err), Err);
   Assert.IsTrue(Err = '', 'no error on a formatted file');
   Assert.IsTrue(Back.BrainUrl = S.BrainUrl, 'brain url');
@@ -76,6 +80,7 @@ begin
   Assert.IsTrue(Back.Decider = S.Decider, 'decider');
   Assert.IsTrue(Back.Python = S.Python, 'python');
   Assert.IsTrue(Back.DriveConsent, 'drive consent');
+  Assert.IsTrue(Back.OnboardingStep = S.OnboardingStep, 'onboarding step');
 end;
 
 procedure TSettingsTests.ParseRejectsAnUnknownSection;
@@ -139,6 +144,30 @@ begin
   Assert.IsTrue(Err <> '', 'an error message is given');
 end;
 
+procedure TSettingsTests.ParseHandlesTheOnboardingStepWord;
+var
+  S: TFFAppSettings;
+  Err: string;
+begin
+  Assert.IsTrue(not FFParseSettings('[session]' + #13#10 +
+    'onboarding_step = brainstorm', S, Err),
+    'an unknown page word is an error');
+  Assert.IsTrue(Err <> '', 'an error message is given');
+
+  Assert.IsTrue(FFParseSettings('[session]' + #13#10 +
+    'onboarding_step = practice', S, Err), Err);
+  Assert.IsTrue(S.OnboardingStep = 'practice', 'known word stored');
+
+  { Absent key keeps the default; empty value means "not started". }
+  Assert.IsTrue(FFParseSettings('[session]' + #13#10 +
+    'onboarding_step =', S, Err), Err);
+  Assert.IsTrue(S.OnboardingStep = '', 'empty stays empty');
+
+  Assert.IsTrue(FFParseSettings('[paths]' + #13#10 +
+    'python = x', S, Err), Err);
+  Assert.IsTrue(S.OnboardingStep = '', 'missing key falls back to default');
+end;
+
 procedure TSettingsTests.ParseAcceptsCommentsLfAndWhitespace;
 var
   S: TFFAppSettings;
@@ -167,6 +196,7 @@ begin
   S.Model := 'claude-sonnet';
   S.Python := 'C:\tools\py\python.exe';
   S.DriveConsent := True;
+  S.OnboardingStep := 'voice';
   P := TPath.GetTempFileName;
   try
     FFSaveSettingsFile(P, S, Err);
@@ -179,6 +209,8 @@ begin
     Assert.IsTrue(Back.Model = S.Model, 'model round trip');
     Assert.IsTrue(Back.Python = S.Python, 'python round trip');
     Assert.IsTrue(Back.DriveConsent, 'drive consent round trip');
+    Assert.IsTrue(Back.OnboardingStep = S.OnboardingStep,
+      'onboarding step round trip');
 
     { A missing file is the defaults, not an error. }
     Assert.IsTrue(FFLoadSettingsFile(P + '.absent', Back, Err),

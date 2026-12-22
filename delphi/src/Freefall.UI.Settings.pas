@@ -1,17 +1,18 @@
 ﻿unit Freefall.UI.Settings;
 
 { The persisted local settings (settings.ini): paths, the brain URL, the
-  session mode, the onboarding picks (provider/model/decider) and the drive
-  consent. API keys never live here - they go to the Windows Credential
-  Manager (Freefall.UI.Credentials). Parsing and formatting are pure string
-  operations, so the logic is tested without touching a disk; the file
-  helpers wrap both. The file format is strict: unknown sections and keys
-  are errors, like the protocol schema. }
+  session mode, the onboarding picks (provider/model/decider), where the
+  first-run flow left off and the drive consent. API keys never live here -
+  they go to the Windows Credential Manager (Freefall.UI.Credentials).
+  Parsing and formatting are pure string operations, so the logic is tested
+  without touching a disk; the file helpers wrap both. The file format is
+  strict: unknown sections and keys are errors, like the protocol schema. }
 
 interface
 
 uses
-  System.Classes, System.IOUtils, System.SysUtils, Freefall.Protocol.Types;
+  System.Classes, System.IOUtils, System.SysUtils, Freefall.Protocol.Types,
+  Freefall.UI.Onboarding;
 
 const
   { Where the client looks for the brain unless the user changes it. }
@@ -30,6 +31,10 @@ type
     Decider: string;      // brain decider spec ('local', ...)
     Python: string;       // brain python.exe (empty: auto-detect)
     DriveConsent: Boolean; // the user granted drive rights (client.state)
+    { Where the first run left off: '' = not started yet, else one of the
+      FFStepKey words (agent/share/permissions/voice/practice). A file
+      without the key keeps ''; resume replays from it through the gates. }
+    OnboardingStep: string;
   end;
 
 function FFDefaultSettings: TFFAppSettings;
@@ -65,11 +70,12 @@ begin
   Result.Decider := FFDefaultDecider;
   Result.Python := '';
   Result.DriveConsent := False;
+  Result.OnboardingStep := '';
 end;
 
 function FFFormatSettings(const ASettings: TFFAppSettings): string;
 var
-  Lines: array[0..8] of string;
+  Lines: array[0..9] of string;
   I: Integer;
 begin
   Lines[0] := '[' + SECTION_PATHS + ']';
@@ -84,6 +90,7 @@ begin
     Lines[8] := 'drive_consent=1'
   else
     Lines[8] := 'drive_consent=0';
+  Lines[9] := 'onboarding_step=' + Trim(ASettings.OnboardingStep);
   Result := '';
   for I := 0 to High(Lines) do
   begin
@@ -100,6 +107,7 @@ var
   I, Eq: Integer;
   Line, Key, Val, Section, Name: string;
   SeenPaths, SeenSession: Boolean;
+  Step: TFFOnboardingStep;
 begin
   ASettings := FFDefaultSettings;
   AErr := '';
@@ -226,6 +234,17 @@ begin
           end;
           Seen.Add(Key);
           ASettings.DriveConsent := Val = '1';
+        end
+        else if Key = 'onboarding_step' then
+        begin
+          { '' = not started yet; otherwise a stable page word. }
+          if (Val <> '') and (not FFStepFromKey(Val, Step)) then
+          begin
+            AErr := 'unknown onboarding step: ' + Val;
+            Exit(False);
+          end;
+          Seen.Add(Key);
+          ASettings.OnboardingStep := Val;
         end
         else
         begin
