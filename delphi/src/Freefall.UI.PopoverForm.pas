@@ -24,7 +24,10 @@
   connected the note strip doubles as the answer strip: the last say line
   renders as the brain's answer, an error frame turns the strip red
   ("Problem: ..."), and every admit clears both so a fresh session starts
-  clean. }
+  clean. A pending confirmation owns the strip first (the session runs with
+  Confirm = cpPrompt): summary + countdown, Yes/No buttons, and the hover
+  over the strip pauses the countdown; a timeout is answered as denial by
+  the client itself. }
 
 interface
 
@@ -34,8 +37,8 @@ uses
   Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Windows, Freefall.Backend,
   Freefall.Client, Freefall.Protocol.Envelope, Freefall.Protocol.Types,
   Freefall.Safety, Freefall.Transport, Freefall.Transport.Socket,
-  Freefall.UI.Bridge, Freefall.UI.Popover, Freefall.UI.Settings,
-  Freefall.UI.TaskBook, Freefall.Backend.Win.Ax,
+  Freefall.UI.Bridge, Freefall.UI.Confirm, Freefall.UI.Popover,
+  Freefall.UI.Settings, Freefall.UI.TaskBook, Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
   Freefall.Backend.Win.Probe;
 
@@ -86,6 +89,12 @@ type
     lblBrainNote: TLabel;
     btnConnect: TButton;
 
+    { Confirm pill: Yes/No live inside the strip while a confirmation is
+      pending; the last hover sync state keeps the countdown paused while
+      the mouse rests on the strip. }
+    btnYes, btnNo: TButton;
+    FConfirmHovering: Boolean;
+
     { Ask field }
     edtAsk: TEdit;
     btnAsk: TButton;
@@ -117,6 +126,9 @@ type
     procedure ConnectClicked(Sender: TObject);
     procedure FormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure QuitClicked(Sender: TObject);
+    procedure ConfirmYesClicked(Sender: TObject);
+    procedure ConfirmNoClicked(Sender: TObject);
+    function ConfirmMouseInside: Boolean;
     procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
     procedure TrayClicked(Sender: TObject);
     procedure TogglePopover(Sender: TObject);
@@ -182,6 +194,7 @@ begin
   FConnectClient := nil;
   FConnectErr := '';
   FFailNote := '';
+  FConfirmHovering := False;
   FQuitRequested := False;
 
   BuildLayout;
@@ -267,6 +280,26 @@ begin
   btnConnect.ShowHint := True;
   btnConnect.Hint := 'Open a session to the brain.';
   btnConnect.OnClick := ConnectClicked;
+
+  { Confirm pill buttons: live inside the strip while a confirmation is
+    pending (RefreshBrain owns their visibility). }
+  btnYes := TButton.Create(Self);
+  btnYes.Parent := pnlBrain;
+  btnYes.Left := 202;
+  btnYes.Top := 8;
+  btnYes.Width := 58;
+  btnYes.Height := 26;
+  btnYes.Caption := 'Yes';
+  btnYes.OnClick := ConfirmYesClicked;
+
+  btnNo := TButton.Create(Self);
+  btnNo.Parent := pnlBrain;
+  btnNo.Left := 268;
+  btnNo.Top := 8;
+  btnNo.Width := 68;
+  btnNo.Height := 26;
+  btnNo.Caption := 'No';
+  btnNo.OnClick := ConfirmNoClicked;
 
   { Ask field. }
   edtAsk := TEdit.Create(Self);
@@ -476,55 +509,83 @@ begin
 end;
 
 procedure TFFPopoverForm.RefreshBrain;
+var
+  PillUp: Boolean;
 begin
   { Reset strip chrome first; each state re-setts what it needs. }
   lblBrainNote.Width := 236;
   lblBrainNote.Font.Color := clBlack;
   btnConnect.Visible := True;
-  case FBridge.Connection of
-    csConnected:
-      { The session is up: the strip speaks only with a brain problem or the
-        last answer line; a problem outranks the answer. }
-      if Trim(FBridge.LastErrorText) <> '' then
-      begin
-        pnlBrain.Visible := True;
-        lblBrainNote.Width := 328;
-        lblBrainNote.Font.Color := clRed;
-        btnConnect.Visible := False;
-        lblBrainNote.Caption := 'Problem: ' + FBridge.LastErrorText;
-      end
-      else if Trim(FBridge.LastSaid) <> '' then
-      begin
-        pnlBrain.Visible := True;
-        lblBrainNote.Width := 328;
-        btnConnect.Visible := False;
-        lblBrainNote.Caption := FBridge.LastSaid;
-      end
-      else
-        pnlBrain.Visible := False;
-    csConnecting:
-      begin
-        pnlBrain.Visible := True;
-        lblBrainNote.Caption := 'Connecting to the brain...';
-        btnConnect.Caption := 'Connect';
-        btnConnect.Enabled := False;
-      end;
-    csUnreachable:
-      begin
-        pnlBrain.Visible := True;
-        if Trim(FFailNote) <> '' then
-          lblBrainNote.Caption := 'Brain unreachable: ' + FFailNote
+  btnYes.Visible := False;
+  btnNo.Visible := False;
+  PillUp := (FClient <> nil) and FClient.ConfirmPending;
+  if PillUp then
+  begin
+    { A pending confirmation owns the strip: the answer comes before any
+      say/error text is read. Hovering the strip pauses the countdown. }
+    pnlBrain.Visible := True;
+    lblBrainNote.Width := 186;
+    btnConnect.Visible := False;
+    btnYes.Visible := True;
+    btnNo.Visible := True;
+    lblBrainNote.Caption := 'Confirm: ' + FClient.ConfirmSummary + ' (' +
+      IntToStr(Round(FClient.ConfirmLeftS)) + 's)';
+    if Visible and (ConfirmMouseInside <> FConfirmHovering) then
+    begin
+      FConfirmHovering := ConfirmMouseInside;
+      FClient.ConfirmHover(FConfirmHovering);
+    end;
+  end
+  else
+  begin
+    { Nothing pending: drop the hover state so the next request starts from
+      a clean flow (no caller call needed - the flow ignores it). }
+    FConfirmHovering := False;
+    case FBridge.Connection of
+      csConnected:
+        { The session is up: the strip speaks only with a brain problem or the
+          last answer line; a problem outranks the answer. }
+        if Trim(FBridge.LastErrorText) <> '' then
+        begin
+          pnlBrain.Visible := True;
+          lblBrainNote.Width := 328;
+          lblBrainNote.Font.Color := clRed;
+          btnConnect.Visible := False;
+          lblBrainNote.Caption := 'Problem: ' + FBridge.LastErrorText;
+        end
+        else if Trim(FBridge.LastSaid) <> '' then
+        begin
+          pnlBrain.Visible := True;
+          lblBrainNote.Width := 328;
+          btnConnect.Visible := False;
+          lblBrainNote.Caption := FBridge.LastSaid;
+        end
         else
-          lblBrainNote.Caption := 'Brain unreachable.';
-        btnConnect.Caption := 'Retry';
+          pnlBrain.Visible := False;
+      csConnecting:
+        begin
+          pnlBrain.Visible := True;
+          lblBrainNote.Caption := 'Connecting to the brain...';
+          btnConnect.Caption := 'Connect';
+          btnConnect.Enabled := False;
+        end;
+      csUnreachable:
+        begin
+          pnlBrain.Visible := True;
+          if Trim(FFailNote) <> '' then
+            lblBrainNote.Caption := 'Brain unreachable: ' + FFailNote
+          else
+            lblBrainNote.Caption := 'Brain unreachable.';
+          btnConnect.Caption := 'Retry';
+          btnConnect.Enabled := True;
+        end;
+    else
+      begin
+        pnlBrain.Visible := True;
+        lblBrainNote.Caption := 'No session yet. Notes go in the box below; press Ask to queue, Connect to start.';
+        btnConnect.Caption := 'Connect';
         btnConnect.Enabled := True;
       end;
-  else
-    begin
-      pnlBrain.Visible := True;
-      lblBrainNote.Caption := 'No session yet. Notes go in the box below; press Ask to queue, Connect to start.';
-      btnConnect.Caption := 'Connect';
-      btnConnect.Enabled := True;
     end;
   end;
 end;
@@ -678,7 +739,9 @@ begin
   if not ModeFromWire(FSettings.Mode, Mode) then
     Mode := fmBackground;
   Cfg.Mode := Mode;
-  Cfg.Confirm := cpDeny;
+  { The popover answers confirmations itself: the client parks the request,
+    the strip's pill decides, and a countdown timeout is a denial. }
+  Cfg.Confirm := cpPrompt;
   Cfg.Platform := 'windows';
   Cfg.ClientName := '';
   Cfg.BoundName := '';
@@ -817,6 +880,7 @@ begin
   { A fresh session starts clean: the previous session's answer lines and
     problem text go away. }
   FBridge.ResetBrainOutput;
+  FConfirmHovering := False;
   { The sink only runs on the main thread (the pump timer), so every Bridge
     mutation stays here. }
   FClient.FrameSink := HandleFrame;
@@ -925,6 +989,48 @@ begin
   FQuitRequested := True;
   Close;
   Application.Terminate;
+end;
+
+procedure TFFPopoverForm.ConfirmYesClicked(Sender: TObject);
+var
+  Ev: TFFConfirmEvent;
+  Err: string;
+begin
+  if FClient = nil then
+    Exit;
+  { An approval inside the settle window is ignored by the flow (the next
+    click lands); a transport failure kills the session view. }
+  Ev := FClient.ConfirmAnswer(True, Err);
+  if (Ev = cfeNone) and (Err <> '') then
+    ShowBroken(Err);
+end;
+
+procedure TFFPopoverForm.ConfirmNoClicked(Sender: TObject);
+var
+  Ev: TFFConfirmEvent;
+  Err: string;
+begin
+  if FClient = nil then
+    Exit;
+  { A denial always counts; a transport failure kills the session view. }
+  Ev := FClient.ConfirmAnswer(False, Err);
+  if (Ev = cfeNone) and (Err <> '') then
+    ShowBroken(Err);
+end;
+
+function TFFPopoverForm.ConfirmMouseInside: Boolean;
+var
+  P: TPoint;
+  Ok: LongBool;
+begin
+  { Screen point vs the strip rectangle, in form coordinates. }
+  Ok := GetCursorPos(P);
+  if not Ok then
+    Exit(False);
+  Dec(P.x, Left + pnlBrain.Left);
+  Dec(P.y, Top + pnlBrain.Top);
+  Result := (P.x >= 0) and (P.y >= 0) and
+    (P.x < pnlBrain.Width) and (P.y < pnlBrain.Height);
 end;
 
 procedure TFFPopoverForm.FormCloseQuery(Sender: TObject;
