@@ -20,7 +20,7 @@ uses
   Freefall.Protocol.Schema, Freefall.Protocol.Envelope,
   Freefall.Protocol.Media, Freefall.Privacy,
   Freefall.Transport, Freefall.Session, Freefall.Safety,
-  Freefall.Runner, Freefall.Backend, Freefall.UI.Confirm;
+  Freefall.Runner, Freefall.Backend, Freefall.UI.Confirm, Freefall.Ink;
 
 const
   { Wire event names the loop emits or answers. The brain-side vocabulary is
@@ -36,6 +36,10 @@ const
   FFEventFrameMeta = 'media.frame.meta';
   FFEventAxElements = 'ax.elements';
   FFEventClientState = 'client.state';
+  { Ink: the brain may push a drawing (ink.draw -> the board) and the client
+    reports board upkeep back with draw.event (kind cleared, by user). }
+  FFEventInkDraw = 'ink.draw';
+  FFEventDrawEvent = 'draw.event';
 
 type
   { One client's startup settings. BoundName '' means full-screen (no bound
@@ -81,6 +85,7 @@ type
     FSeq: Cardinal;
     FGuard: TFFFrameGuard;
     FGuardBound: Boolean;
+    FInk: TFFInkBoard;
     function NowSec: Double;
     function GetStopped: Boolean;
     function GetQueueCount: Integer;
@@ -99,6 +104,10 @@ type
       object. Used by the auto-policies, by ConfirmAnswer and by expiry. }
     function SendConfirmReply(const AConfirmId: string; AApproved: Boolean;
       out AErr: string): Boolean;
+    { Builds and sends one draw.event (kind/by as given, optional ids array).
+      Used by SendDrawCleared and any future dismiss/pause reporting. }
+    function SendDrawEvent(const AKind: string; const ABy: string;
+      const AIDs: TArray<string>; out AErr: string): Boolean;
   public
     constructor Create(const ATransport: IFFTransport;
       const ABackends: TFFBackends; const AConfig: TFFClientConfig);
@@ -175,6 +184,15 @@ type
     property Said: TArray<string> read FSaid;
     property BrainLog: TArray<string> read FBrainLog;
     property Runner: TFFRunner read FRunner;
+
+    { Ink marks the brain pushes (ink.draw) land on the board; caller renders
+      them. InkLiveCount = marks still unexpired once Prune has run. }
+    property InkBoard: TFFInkBoard read FInk;
+    function InkLiveCount: Integer;
+
+    { Send draw.event kind=cleared by=user: the overlay was cleared (Esc /
+      the clear-board path). False plus AErr only on a transport failure. }
+    function SendDrawCleared(out AErr: string): Boolean;
   end;
 
 function FFDefaultClock: Double;
@@ -209,6 +227,7 @@ begin
   FSeq := 0;
   FGuard := nil;
   FGuardBound := False;
+  FInk := TFFInkBoard.Create;
 end;
 
 destructor TFFClient.Destroy;
@@ -216,6 +235,7 @@ begin
   FFinished.Free;
   FGuard.Free;
   FConfirm.Free;
+  FInk.Free;
   FRunner.Free;
   inherited;
 end;
@@ -572,6 +592,40 @@ begin
   Result := SendFrame(FFEventConfirmReply, Data, AErr);
 end;
 
+function TFFClient.SendDrawEvent(const AKind: string; const ABy: string;
+  const AIDs: TArray<string>; out AErr: string): Boolean;
+var
+  Data: TJSONObject;
+  Arr: TJSONArray;
+  Id: string;
+begin
+  Data := TJSONObject.Create;
+  FFWriteString(Data, 'kind', AKind);
+  if Length(AIDs) > 0 then
+  begin
+    Arr := TJSONArray.Create;
+    for Id in AIDs do
+      Arr.AddElement(TJSONString.Create(Id));
+    FFWriteArray(Data, 'ids', Arr);
+    Arr.Free;
+  end;
+  FFWriteString(Data, 'by', ABy);
+  Result := SendFrame(FFEventDrawEvent, Data, AErr);
+end;
+
+function TFFClient.SendDrawCleared(out AErr: string): Boolean;
+begin
+  Result := SendDrawEvent('cleared', 'user', [], AErr);
+end;
+
+function TFFClient.InkLiveCount: Integer;
+var
+  L: TArray<TFFInkMark>;
+begin
+  L := FInk.Live(Round(NowSec * 1000.0));
+  Result := Length(L);
+end;
+
 function TFFClient.HandleOne(const AEnv: TFFEnvelope;
   out AErr: string): Boolean;
 var
@@ -590,6 +644,7 @@ var
   Rows: TArray<TFFAxElement>;
   HasFrame: Boolean;
   QFrame: TFFUInt2;
+  Mark: TFFInkMark;
   Approved: Boolean;
   I: Integer;
 begin
@@ -688,8 +743,23 @@ begin
         if not SendFrame(FFEventAxResult, Data, AErr) then
           Exit(False);
       end;
+  end
+  else if ET = FFEventInkDraw then
+  begin
+    { The brain asks for a drawing. Fold it onto the board; a mark the schema
+      won't accept (or a bad shape) is logged and dropped so a stray frame
+      never breaks the loop. }
+    if FFCheckObject('InkDraw', AEnv.Data, CheckErr) then
+    begin
+      if FFInkDrawToMark(AEnv.Data, Round(NowSec * 1000.0), Mark, CheckErr) then
+        FInk.Add(Mark)
+      else
+        AddBrainLog('ink.draw ignored: ' + CheckErr);
+    end
+    else
+      AddBrainLog('ink.draw ignored: ' + CheckErr);
   end;
-  { task.updated, safety.*, live.*, ink.draw: ignored like BrainEvent::Other. }
+  { task.updated, safety.*, live.*: ignored like BrainEvent::Other. }
 end;
 
 function TFFClient.Start(ATimeoutMs: Cardinal; out AErr: string): Boolean;

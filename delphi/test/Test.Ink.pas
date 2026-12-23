@@ -6,11 +6,15 @@
 interface
 
 uses
-  DUnitX.TestFramework;
+  DUnitX.TestFramework, Freefall.Ink;
 
 type
   [TestFixture]
   TInkTests = class
+  private
+    { Parse a raw ink.draw JSON payload through FFInkDrawToMark. }
+    function Draw(const Js: string; ANow: Int64;
+      out MK: TFFInkMark; out Err: string): Boolean;
   public
     [Test]
     procedure NamedColorsResolve;
@@ -32,12 +36,29 @@ type
     procedure PruneKeepsOnlyUnexpired;
     [Test]
     procedure LiveReturnsSurvivorsInOrder;
+    [Test]
+    procedure ParserRectFoldsBox;
+    [Test]
+    procedure ParserCircleRadiusBecomesWidth;
+    [Test]
+    procedure ParserDefaultsWidthAndZeroes;
+    [Test]
+    procedure ParserTextCarriesText;
+    [Test]
+    procedure ParserTtlDefaultAndZero;
+    [Test]
+    procedure ParserColorFallbackAndNames;
+    [Test]
+    procedure ParserBadShapeErrs;
+    [Test]
+    procedure ParserClearFlag;
   end;
 
 implementation
 
 uses
-  Freefall.Ink,
+  System.Json,
+  Freefall.Protocol.Json,
   Freefall.Protocol.Types;
 
 function MakeMark(const AShape: TFFInkShape; AX: Integer; ACreated: Int64;
@@ -209,6 +230,125 @@ begin
   finally
     B.Free;
   end;
+end;
+
+function TInkTests.Draw(const Js: string; ANow: Int64;
+  out MK: TFFInkMark; out Err: string): Boolean;
+var
+  Data: TJSONObject;
+begin
+  Data := FFParseObject(Js);
+  try
+    Result := FFInkDrawToMark(Data, ANow, MK, Err);
+  finally
+    Data.Free;
+  end;
+end;
+
+procedure TInkTests.ParserRectFoldsBox;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsTrue(Draw('{"shape":"rect","params":{"x":10,"y":20,"w":100,"h":50},' +
+    '"ttl_ms":1500}', 1000, MK, Err), Err);
+  Assert.IsTrue(MK.Shape = isRect);
+  Assert.IsTrue((MK.X = 10) and (MK.Y = 20) and (MK.W = 100) and (MK.H = 50));
+  Assert.IsTrue(MK.X2 = 110, 'X2 = X + W');
+  Assert.IsTrue(MK.CreatedAtMs = 1000);
+  Assert.IsTrue(MK.ExpiresAtMs = 2500);
+end;
+
+procedure TInkTests.ParserCircleRadiusBecomesWidth;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsTrue(Draw('{"shape":"circle","params":{"x":5,"y":5,"r":30}}',
+    1000, MK, Err), Err);
+  Assert.IsTrue(MK.Shape = isCircle);
+  Assert.IsTrue((MK.W = 60) and (MK.H = 60), 'r doubles to w/h');
+  Assert.IsTrue((MK.X = 5) and (MK.Y = 5));
+  Assert.IsTrue(MK.ExpiresAtMs = 1000 + FFInkDefaultTtlMs, 'default ttl');
+end;
+
+procedure TInkTests.ParserDefaultsWidthAndZeroes;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsTrue(Draw('{"shape":"rect","params":{}}', 500, MK, Err), Err);
+  Assert.IsTrue((MK.X = 0) and (MK.Y = 0));
+  Assert.IsTrue((MK.W = 40) and (MK.H = 40), 'w/h default 40');
+end;
+
+procedure TInkTests.ParserTextCarriesText;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsTrue(Draw('{"shape":"text","params":{"x":1,"y":2,"w":10,"h":4,' +
+    '"text":"hi"}}', 700, MK, Err), Err);
+  Assert.IsTrue(MK.Shape = isText);
+  Assert.IsTrue(MK.Text = 'hi');
+  Assert.IsTrue((MK.X = 1) and (MK.W = 10) and (MK.H = 4));
+end;
+
+procedure TInkTests.ParserTtlDefaultAndZero;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsTrue(Draw('{"shape":"rect","params":{},"ttl_ms":0}', 2000, MK, Err),
+    Err);
+  Assert.IsTrue(MK.CreatedAtMs = 2000);
+  Assert.IsTrue(MK.ExpiresAtMs = 2000, 'ttl 0 expires at once');
+
+  Assert.IsTrue(Draw('{"shape":"rect","params":{}}', 3000, MK, Err), Err);
+  Assert.IsTrue(MK.ExpiresAtMs = 3000 + FFInkDefaultTtlMs, 'default ttl_ms 1200');
+end;
+
+procedure TInkTests.ParserColorFallbackAndNames;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsTrue(Draw('{"shape":"rect","params":{},"color":"#zzzzzz"}',
+    1, MK, Err), Err);
+  Assert.IsTrue((MK.Color.R = 0) and (MK.Color.G = 0) and (MK.Color.B = $FF),
+    'bad color falls back to blue');
+  Assert.IsTrue(MK.Color.A = $FF);
+
+  Assert.IsTrue(Draw('{"shape":"rect","params":{},"color":"#ff0000"}',
+    1, MK, Err), Err);
+  Assert.IsTrue((MK.Color.R = $FF) and (MK.Color.G = 0) and (MK.Color.B = 0));
+
+  Assert.IsTrue(Draw('{"shape":"rect","params":{},"color":"red"}',
+    1, MK, Err), Err);
+  Assert.IsTrue((MK.Color.R = $FF) and (MK.Color.B = 0));
+
+  Assert.IsTrue(Draw('{"shape":"rect","params":{}}', 1, MK, Err), Err);
+  Assert.IsTrue(MK.Color.B = $FF, 'absent color is blue');
+end;
+
+procedure TInkTests.ParserBadShapeErrs;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsFalse(Draw('{"shape":"weird","params":{}}', 1, MK, Err));
+  Assert.IsTrue(Err <> '', 'bad shape reports an error');
+  Assert.IsFalse(Draw('{"params":{}}', 1, MK, Err));
+  Assert.IsTrue(Err <> '', 'missing shape reports an error');
+end;
+
+procedure TInkTests.ParserClearFlag;
+var
+  MK: TFFInkMark;
+  Err: string;
+begin
+  Assert.IsTrue(Draw('{"shape":"clear"}', 1, MK, Err), Err);
+  Assert.IsTrue(MK.Shape = isClear);
 end;
 
 end.

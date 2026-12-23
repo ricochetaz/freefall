@@ -59,6 +59,10 @@ type
     [Test]
     procedure WaitGateHoldsUntilTheClockMoves;
     [Test]
+    procedure InkDrawFoldsOntoTheBoard;
+    [Test]
+    procedure DrawClearedSendsTheEvent;
+    [Test]
     procedure SayAndErrorAreRecorded;
     [Test]
     procedure CaptureOnceFullScreenSendsBinaryAndMeta;
@@ -1615,6 +1619,64 @@ begin
     Assert.IsFalse(C.Pump(1000, EvType, Err));
     Assert.IsTrue(Err <> '', 'the parse error is reported');
     Assert.IsTrue(GSinkSeen = '', 'the broken frame skipped the sink');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.InkDrawFoldsOntoTheBoard;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data, Params: TJSONObject;
+  Json, Err, EvType: string;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'shape', 'rect');
+    Params := TJSONObject.Create;
+    FFWriteNumber(Params, 'x', 10);
+    FFWriteNumber(Params, 'y', 20);
+    FFWriteNumber(Params, 'w', 100);
+    FFWriteNumber(Params, 'h', 50);
+    FFWriteObject(Data, 'params', Params);
+    Params.Free;
+    FFWriteNumber(Data, 'ttl_ms', 1500);
+
+    Json := BrainFrame('ink.draw', Data, 's-ink');
+    Assert.IsTrue(B.SendText(Json, Err), Err);  { BrainFrame took Data }
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+    Assert.IsTrue(EvType = 'ink.draw');
+    Assert.IsTrue(C.InkBoard.Count = 1, 'the mark landed on the board');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.DrawClearedSendsTheEvent;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Json, Err, S: string;
+  Env: TFFEnvelope;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Err := '';
+    Assert.IsTrue(C.SendDrawCleared(Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'draw.event');
+      Assert.IsTrue(FFReadString(Env.Data, 'kind', S) and (S = 'cleared'));
+      Assert.IsTrue(FFReadString(Env.Data, 'by', S) and (S = 'user'));
+    finally
+      Env.Free;
+    end;
   finally
     C.Free;
   end;

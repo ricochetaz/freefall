@@ -13,12 +13,16 @@
 interface
 
 uses
-  System.SysUtils,
-  Freefall.Protocol.Types;
+  System.SysUtils, System.Json,
+  Freefall.Protocol.Types, Freefall.Protocol.Json;
 
 const
   { An ink.draw without ttl_ms shows for this long (the reference default). }
   FFInkDefaultTtlMs = 1200;
+
+  { When color is absent or unparsable the mark falls back to this (the
+    reference palette's canopy blue), so a stray color never drops a frame. }
+  FFInkDefaultColorHex = 'blue';
 
 type
   { One parsed color: opaque bytes, premultiplied-ready for a layered window. }
@@ -68,6 +72,15 @@ type
   '#RRGGBB' / '#RRGGBBAA'. False on anything else - the caller decides what a
   bad color means (default or reject). }
 function FFInkParseColor(const AText: string; out AColor: TFFInkColor): Boolean;
+
+{ Fold one ink.draw payload into a live mark, mirroring ClientSession.ink:
+  x/y default 0, w from params.w (else r*2, else 40), h = params.h (else w);
+  ttl absent -> FFInkDefaultTtlMs, ttl = 0 expires at ANowMs; a text mark
+  carries params.text. ANowMs seeds CreatedAtMs and the expiry math - pass the
+  clock, this function holds none. color absent/garbage -> FFInkDefaultColorHex.
+  AErr only if the shape is not one of the six. }
+function FFInkDrawToMark(const AData: TJSONObject; ANowMs: Int64;
+  out AMark: TFFInkMark; out AErr: string): Boolean;
 
 implementation
 
@@ -222,6 +235,88 @@ end;
 function TFFInkBoard.Count: Integer;
 begin
   Result := Length(FMarks);
+end;
+
+{ ---- ink.draw -> mark ---- }
+
+function FFInkDrawToMark(const AData: TJSONObject; ANowMs: Int64;
+  out AMark: TFFInkMark; out AErr: string): Boolean;
+var
+  ShapeStr, ColorStr, Text: string;
+  Shape: TFFInkShape;
+  Dx, Dy, Dw, Dh, Dr: Double;
+  TTL: Int64;
+  Color: TFFInkColor;
+  P: TJSONObject;
+begin
+  { A clear frames nothing; seed everything so an absent field stays sane. }
+  AMark.Shape := isRect;
+  AMark.X := 0;
+  AMark.Y := 0;
+  AMark.X2 := 0;
+  AMark.Y2 := 0;
+  AMark.W := 0;
+  AMark.H := 0;
+  AMark.Text := '';
+  AMark.Color.R := 0;
+  AMark.Color.G := 0;
+  AMark.Color.B := 0;
+  AMark.Color.A := 0;
+  AMark.CreatedAtMs := ANowMs;
+  AMark.ExpiresAtMs := ANowMs;
+
+  if not FFReadString(AData, 'shape', ShapeStr) or
+    not InkShapeFromWire(ShapeStr, Shape) then
+  begin
+    AErr := 'ink.draw: bad shape';
+    Exit(False);
+  end;
+  AMark.Shape := Shape;
+
+  { Params hold x/y/w/h (or r) and, for text, text. Required when not clear,
+    but being lenient here keeps a stray frame from killing the loop. }
+  Dx := 0;
+  Dy := 0;
+  Dw := 40;
+  Dh := 40;
+  if FFReadObject(AData, 'params', P) then
+  begin
+    FFReadNumber(P, 'x', Dx);
+    FFReadNumber(P, 'y', Dy);
+    if not FFReadNumber(P, 'w', Dw) then
+    begin
+      if FFReadNumber(P, 'r', Dr) then
+        Dw := Dr * 2
+      else
+        Dw := 40;
+    end;
+    if not FFReadNumber(P, 'h', Dh) then
+      Dh := Dw;
+    FFReadString(P, 'text', Text);
+  end;
+
+  TTL := FFInkDefaultTtlMs;
+  if not FFReadInt(AData, 'ttl_ms', TTL) then
+    TTL := FFInkDefaultTtlMs;
+
+  ColorStr := '';
+  FFReadString(AData, 'color', ColorStr);
+  if ColorStr = '' then
+    FFInkParseColor(FFInkDefaultColorHex, Color)
+  else if not FFInkParseColor(ColorStr, Color) then
+    FFInkParseColor(FFInkDefaultColorHex, Color);
+
+  AMark.X := Round(Dx);
+  AMark.Y := Round(Dy);
+  AMark.X2 := AMark.X + Round(Dw);
+  AMark.Y2 := AMark.Y + Round(Dh);
+  AMark.W := Round(Dw);
+  AMark.H := Round(Dh);
+  AMark.Text := Text;
+  AMark.Color := Color;
+  AMark.CreatedAtMs := ANowMs;
+  AMark.ExpiresAtMs := ANowMs + TTL;
+  Result := True;
 end;
 
 end.
