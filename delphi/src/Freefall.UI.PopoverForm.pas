@@ -27,7 +27,9 @@
   clean. A pending confirmation owns the strip first (the session runs with
   Confirm = cpPrompt): summary + countdown, Yes/No buttons, and the hover
   over the strip pauses the countdown; a timeout is answered as denial by
-  the client itself. }
+  the client itself. Before connecting, FFEnsureBrain (Freefall.UI.BrainProcess)
+  makes sure something answers the brain URL - it starts the bundled brain and
+  waits when none is listening, and the form stops that child on teardown. }
 
 interface
 
@@ -37,8 +39,9 @@ uses
   Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Windows, Freefall.Backend,
   Freefall.Client, Freefall.Protocol.Envelope, Freefall.Protocol.Types,
   Freefall.Safety, Freefall.Transport, Freefall.Transport.Socket,
-  Freefall.UI.Bridge, Freefall.UI.Confirm, Freefall.UI.Popover,
-  Freefall.UI.Settings, Freefall.UI.TaskBook, Freefall.Backend.Win.Ax,
+  Freefall.UI.Bridge, Freefall.UI.BrainProcess, Freefall.UI.Confirm,
+  Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.TaskBook,
+  Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
   Freefall.Backend.Win.Probe;
 
@@ -66,6 +69,10 @@ type
     FQuitRequested: Boolean;
     FBridge: TFFBridge;
     FClient: TFFClient;
+    { The bundled brain this client itself started (nothing was listening at
+      the brain URL); the form stops it on teardown. Nil when someone else's
+      brain serves the session or none was started. }
+    FBrain: TFFStartedBrain;
 
     { Connect handoff: the worker thread posts its result here under
       FConnectLock; the pump timer takes it on the main thread. }
@@ -188,6 +195,7 @@ begin
 
   FBridge := TFFBridge.Create;
   FClient := nil;
+  FBrain := nil;
   FConnectLock := TCriticalSection.Create;
   FConnectReady := False;
   FConnectOk := False;
@@ -772,13 +780,36 @@ begin
     var
       T: TFFSocketTransport;
       C: TFFClient;
+      B: TFFStartedBrain;
       Ok: Boolean;
       Err: string;
       Latch: Boolean;
     begin
+      B := nil;
+      Err := '';
+      { Before the wire, make sure a brain answers at the URL: when this client
+        is in an install and nothing listens yet, FFEnsureBrain starts the
+        bundled brain and waits for it. It owns the started child in B (nil when
+        one was already there or none can be started), and the form keeps it for
+        the whole run (stopped on teardown). A bad URL or a brain that fails to
+        come up is reported and short-circuits the connect. }
+      if not FFEnsureBrain(AUrl, ParamStr(0), FFBrainStartWaitMs, B, Err) then
+      begin
+        FConnectLock.Enter;
+        try
+          FConnectReady := True;
+          FConnectOk := False;
+          FConnectErr := Err;
+          FConnectClient := nil;
+        finally
+          FConnectLock.Leave;
+        end;
+        Exit;
+      end;
+      if B <> nil then
+        FBrain := B;
       T := TFFSocketTransport.Create;
       C := nil;
-      Err := '';
       try
         Ok := T.Connect(AUrl, Err);
         if Ok then
@@ -967,6 +998,13 @@ begin
       socket and the reader thread joins within its bounded wait. }
     FClient.Free;
     FClient := nil;
+  end;
+  { Stop the brain this client started (if any); Stop joins its reader threads
+    and the freed handle ends the child process. }
+  if FBrain <> nil then
+  begin
+    FBrain.Free;
+    FBrain := nil;
   end;
 end;
 
