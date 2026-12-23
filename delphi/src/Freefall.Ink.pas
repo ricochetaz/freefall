@@ -1,0 +1,227 @@
+﻿unit Freefall.Ink;
+
+{ The ink model for on-screen drawings (stage 7, pure logic - no Win32, no
+  windows). The brain asks for a drawing with an ink.draw envelope (shape,
+  params, optional color, optional ttl_ms) and a clear wipes the board.
+  Semantics ported from the reference clients (app/Sources FreefallClient
+  ClientSession.ink): a mark lives until CreatedAtMs + ttl_ms, ttl_ms absent
+  means FFInkDefaultTtlMs (1200), ttl_ms = 0 expires at once; a mark of shape
+  clear wipes the board. Colors are the x-draw table: the fifteen names
+  (case-insensitive) or #RRGGBB / #RRGGBBAA. The caller passes the clock (the
+  board has no timer): Live/Prune decide what is still alive. }
+
+interface
+
+uses
+  System.SysUtils,
+  Freefall.Protocol.Types;
+
+const
+  { An ink.draw without ttl_ms shows for this long (the reference default). }
+  FFInkDefaultTtlMs = 1200;
+
+type
+  { One parsed color: opaque bytes, premultiplied-ready for a layered window. }
+  TFFInkColor = record
+    R: Byte;
+    G: Byte;
+    B: Byte;
+    A: Byte;
+  end;
+
+  { One drawn mark in frame pixels. Circle/rect: X/Y top-left, W/H size (the
+    caller folds the brain's params into the box the way the reference does:
+    w/h from params, a circle's r becoming W = H = 2r with r defaulting to
+    10, w/h defaulting to 40). Arrow/line: X/Y start, X2/Y2 end.
+    Text: X/Y anchor, Text content. }
+  TFFInkMark = record
+    Shape: TFFInkShape;
+    X: Integer;
+    Y: Integer;
+    X2: Integer;
+    Y2: Integer;
+    W: Integer;
+    H: Integer;
+    Text: string;
+    Color: TFFInkColor;
+    CreatedAtMs: Int64;
+    ExpiresAtMs: Int64;
+  end;
+
+  { The marks currently on screen. Add appends (a clear-shaped mark wipes
+    everything instead); Clear drops all; Prune removes expired marks against
+    the given clock; Live returns the survivors. Plain dynamic array: no
+    timers, no windows, no clock of its own. }
+  TFFInkBoard = class
+  strict private
+    FMarks: TArray<TFFInkMark>;
+  public
+    constructor Create;
+    procedure Add(const AMark: TFFInkMark);
+    procedure Clear;
+    procedure Prune(ANowMs: Int64);
+    function Live(ANowMs: Int64): TArray<TFFInkMark>;
+    function Count: Integer;
+  end;
+
+{ Named colors from the protocol x-draw table (case-insensitive) or hex
+  '#RRGGBB' / '#RRGGBBAA'. False on anything else - the caller decides what a
+  bad color means (default or reject). }
+function FFInkParseColor(const AText: string; out AColor: TFFInkColor): Boolean;
+
+implementation
+
+{ ---- colors ---- }
+
+type
+  TFFNamedColor = record
+    Name: string;
+    R: Byte;
+    G: Byte;
+    B: Byte;
+  end;
+
+const
+  FFNamedColors: array[0..14] of TFFNamedColor = (
+    (Name: 'red';    R: $FF; G: $00; B: $00),
+    (Name: 'orange'; R: $FF; G: $A5; B: $00),
+    (Name: 'yellow'; R: $FF; G: $FF; B: $00),
+    (Name: 'green';  R: $00; G: $80; B: $00),
+    (Name: 'mint';   R: $98; G: $FF; B: $98),
+    (Name: 'teal';   R: $00; G: $80; B: $80),
+    (Name: 'cyan';   R: $00; G: $FF; B: $FF),
+    (Name: 'blue';   R: $00; G: $00; B: $FF),
+    (Name: 'indigo'; R: $4B; G: $00; B: $82),
+    (Name: 'purple'; R: $80; G: $00; B: $80),
+    (Name: 'pink';   R: $FF; G: $C0; B: $CB),
+    (Name: 'brown';  R: $A5; G: $2A; B: $2A),
+    (Name: 'gray';   R: $80; G: $80; B: $80),
+    (Name: 'white';  R: $FF; G: $FF; B: $FF),
+    (Name: 'black';  R: $00; G: $00; B: $00)
+  );
+
+function HexVal(C: Char): Integer;
+begin
+  if (C >= '0') and (C <= '9') then
+    Result := Ord(C) - Ord('0')
+  else if (C >= 'A') and (C <= 'F') then
+    Result := Ord(C) - Ord('A') + 10
+  else if (C >= 'a') and (C <= 'f') then
+    Result := Ord(C) - Ord('a') + 10
+  else
+    Result := -1;
+end;
+
+{ One byte from two hex digits; -1 when either digit is invalid. }
+function HexByte(const S: string; I: Integer): Integer;
+var
+  Hi, Lo: Integer;
+begin
+  Hi := HexVal(S[I]);
+  Lo := HexVal(S[I + 1]);
+  if (Hi < 0) or (Lo < 0) then
+    Exit(-1);
+  Result := Hi * 16 + Lo;
+end;
+
+function FFInkParseColor(const AText: string; out AColor: TFFInkColor): Boolean;
+var
+  Low: string;
+  I: Integer;
+  V: Integer;
+begin
+  Result := False;
+  AColor.R := 0;
+  AColor.G := 0;
+  AColor.B := 0;
+  AColor.A := 0;
+  Low := LowerCase(AText);
+  for I := 0 to High(FFNamedColors) do
+    if FFNamedColors[I].Name = Low then
+    begin
+      AColor.R := FFNamedColors[I].R;
+      AColor.G := FFNamedColors[I].G;
+      AColor.B := FFNamedColors[I].B;
+      AColor.A := $FF;
+      Exit(True);
+    end;
+  if (Length(Low) <> 7) and (Length(Low) <> 9) then
+    Exit;
+  if Low[1] <> '#' then
+    Exit;
+  V := HexByte(Low, 2);
+  if V < 0 then
+    Exit;
+  AColor.R := Byte(V);
+  V := HexByte(Low, 4);
+  if V < 0 then
+    Exit;
+  AColor.G := Byte(V);
+  V := HexByte(Low, 6);
+  if V < 0 then
+    Exit;
+  AColor.B := Byte(V);
+  AColor.A := $FF;
+  if Length(Low) = 9 then
+  begin
+    V := HexByte(Low, 8);
+    if V < 0 then
+      Exit;
+    AColor.A := Byte(V);
+  end;
+  Result := True;
+end;
+
+{ ---- board ---- }
+
+constructor TFFInkBoard.Create;
+begin
+  inherited Create;
+  SetLength(FMarks, 0);
+end;
+
+procedure TFFInkBoard.Add(const AMark: TFFInkMark);
+begin
+  if AMark.Shape = isClear then
+  begin
+    Clear;
+    Exit;
+  end;
+  SetLength(FMarks, Length(FMarks) + 1);
+  FMarks[High(FMarks)] := AMark;
+end;
+
+procedure TFFInkBoard.Clear;
+begin
+  SetLength(FMarks, 0);
+end;
+
+procedure TFFInkBoard.Prune(ANowMs: Int64);
+var
+  I, Keep: Integer;
+begin
+  Keep := 0;
+  for I := 0 to High(FMarks) do
+    if FMarks[I].ExpiresAtMs > ANowMs then
+    begin
+      if Keep <> I then
+        FMarks[Keep] := FMarks[I];
+      Inc(Keep);
+    end;
+  SetLength(FMarks, Keep);
+end;
+
+function TFFInkBoard.Live(ANowMs: Int64): TArray<TFFInkMark>;
+begin
+  Prune(ANowMs);
+  SetLength(Result, Length(FMarks));
+  if Length(FMarks) > 0 then
+    Move(FMarks[0], Result[0], Length(FMarks) * SizeOf(TFFInkMark));
+end;
+
+function TFFInkBoard.Count: Integer;
+begin
+  Result := Length(FMarks);
+end;
+
+end.
