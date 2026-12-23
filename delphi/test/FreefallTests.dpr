@@ -31,7 +31,8 @@ uses
   Test.Onboarding,
   Test.TaskBook,
   Test.Buddy,
-  Test.Popover;
+  Test.Popover,
+  Test.Bridge;
 
 var
   Runner: ITestRunner;
@@ -67,6 +68,7 @@ begin
     TDUnitX.RegisterTestFixture(TTaskBookTests);
     TDUnitX.RegisterTestFixture(TBuddyTests);
     TDUnitX.RegisterTestFixture(TPopoverTests);
+    TDUnitX.RegisterTestFixture(TBridgeTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;
