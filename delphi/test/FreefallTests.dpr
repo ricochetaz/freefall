@@ -30,7 +30,8 @@ uses
   Test.ConfirmFlow,
   Test.Onboarding,
   Test.TaskBook,
-  Test.Buddy;
+  Test.Buddy,
+  Test.Popover;
 
 var
   Runner: ITestRunner;
@@ -65,6 +66,7 @@ begin
     TDUnitX.RegisterTestFixture(TOnboardingTests);
     TDUnitX.RegisterTestFixture(TTaskBookTests);
     TDUnitX.RegisterTestFixture(TBuddyTests);
+    TDUnitX.RegisterTestFixture(TPopoverTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;
