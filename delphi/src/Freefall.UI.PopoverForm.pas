@@ -12,21 +12,38 @@
   brain note strip, the ask field, the mode segments with their hint note, the
   Recent rows (FFRecentCount of them + an empty hint) and the footer
   (History/Settings/Quit). Controls are built in code; the form starts hidden
-  in the tray and pops up under the tray icon. No network/brain yet - the
-  Connect and Ask buttons are placeholders wired in the live-connect slice. }
+  in the tray and pops up under the tray icon.
+
+  The live-connect slice wires the shell to a real session: btnConnect hands
+  the URL to a worker thread that connects the raw-socket transport and runs
+  TFFClient.Start off the UI thread (Start busy-polls until session.created);
+  a 250 ms timer then pumps the session on the main thread and routes every
+  parsed frame through the pure Freefall.UI.Bridge (task/label/say/ask queue),
+  so the form itself stays logic-free. Ask sends through the session when
+  connected and otherwise queues into the Bridge until the next connect. }
 
 interface
 
 uses
-  System.Classes, System.SysUtils, System.UITypes, Vcl.Buttons, Vcl.Controls,
-  Vcl.Dialogs, Vcl.ExtCtrls, Vcl.Forms, Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls,
-  Winapi.Windows, Freefall.UI.Buddy, Freefall.UI.Popover,
-  Freefall.UI.Settings, Freefall.UI.TaskBook;
+  System.Classes, System.SysUtils, System.SyncObjs, System.UITypes,
+  Vcl.Buttons, Vcl.Controls, Vcl.Dialogs, Vcl.ExtCtrls, Vcl.Forms,
+  Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Windows, Freefall.Backend,
+  Freefall.Client, Freefall.Protocol.Envelope, Freefall.Protocol.Types,
+  Freefall.Safety, Freefall.Transport, Freefall.Transport.Socket,
+  Freefall.UI.Bridge, Freefall.UI.Popover, Freefall.UI.Settings,
+  Freefall.UI.TaskBook, Freefall.Backend.Win.Ax,
+  Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
+  Freefall.Backend.Win.Probe;
 
 const
   { The popover box size (PopoverView.swift fixes width 360). }
   FFPopoverWidth = 360;
   FFPopoverHeight = 362;
+
+  { Pump cadence (ms) and the connect settle budget: Start gives up waiting
+    for session.created after FFConnectSettleMs, mirroring the harness. }
+  FFRefreshMs = 250;
+  FFConnectSettleMs = 10000;
 
   { The four mode words in switcher order (the Popover wire words). }
   FFModeWords: array[0..3] of string = (FFModeDryRun, FFModeBackground,
@@ -35,14 +52,26 @@ const
 type
   TFFPopoverForm = class(TForm)
   strict private
-    { State the form shows. }
+    { State the form shows. Connection, buddy and task state live in the
+      Bridge; the form only draws them. }
     FSettingsPath: string;
     FSettings: TFFAppSettings;
-    FStatus: TFFConnectionStatus;
-    FBuddy: TFFMenuBarActivity;
-    FBook: TFFTaskBook;
-    FSession: string;
     FQuitRequested: Boolean;
+    FBridge: TFFBridge;
+    FClient: TFFClient;
+
+    { Connect handoff: the worker thread posts its result here under
+      FConnectLock; the pump timer takes it on the main thread. }
+    FConnectLock: TCriticalSection;
+    FFConnectWorker: TThread;
+    FConnectReady: Boolean;
+    FConnectOk: Boolean;
+    FConnectClient: TFFClient;
+    FConnectErr: string;
+    { Last failure text shown on the brain strip. }
+    FFailNote: string;
+
+    FTimer: TTimer;
 
     { Header }
     lblBrand, lblStatus: TLabel;
@@ -81,6 +110,7 @@ type
     procedure BuildTray;
     procedure ModeButton(Sender: TObject);
     procedure AskClicked(Sender: TObject);
+    procedure ConnectClicked(Sender: TObject);
     procedure FormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure QuitClicked(Sender: TObject);
     procedure FormCloseQuery(Sender: TObject; var CanClose: Boolean);
@@ -89,10 +119,26 @@ type
     procedure ShowAtWorkAreaCorner;
     procedure RefreshAll;
     procedure RefreshStatus;
+    procedure RefreshBrain;
     procedure RefreshMode;
     procedure RefreshRecent;
     function TailTitle(const ATitle: string): string;
     procedure SaveSettings;
+
+    { Live connect: worker off the UI thread, result latched under
+      FConnectLock, taken and applied by the pump timer. }
+    procedure BeginConnect(const AUrl: string);
+    procedure StartConnectWorker(const AUrl: string;
+      const ACfg: TFFClientConfig; const ABacks: TFFBackends);
+    procedure TimerTick(Sender: TObject);
+    function TakeConnectResult(out AOk: Boolean; out AClient: TFFClient;
+      out AErr: string): Boolean;
+    procedure AdmitClient(Client: TFFClient);
+    procedure ShowConnectFailed(const AErr: string);
+    procedure ShowBroken(const AErr: string);
+    procedure HandleFrame(const AEnv: TFFEnvelope);
+    procedure JoinConnectWorker;
+    procedure ReleaseSession;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -124,23 +170,36 @@ begin
   if not FFLoadSettingsFile(FSettingsPath, FSettings, Err) then
     FSettings := FFDefaultSettings;
 
-  FStatus := csOff;
-  FBuddy.State := bsIdle;
-  FBuddy.MicrophoneOpen := False;
-  FSession := '';
+  FBridge := TFFBridge.Create;
+  FClient := nil;
+  FConnectLock := TCriticalSection.Create;
+  FConnectReady := False;
+  FConnectOk := False;
+  FConnectClient := nil;
+  FConnectErr := '';
+  FFailNote := '';
   FQuitRequested := False;
-  FBook := TFFTaskBook.Create;
 
   BuildLayout;
   BuildTray;
   for I := 0 to 3 do
     FModeButtons[I].Tag := I;
+
+  { The pump timer drains the live session into the Bridge on the main
+    thread; it is the only consumer of the client's frames. }
+  FTimer := TTimer.Create(Self);
+  FTimer.Interval := FFRefreshMs;
+  FTimer.OnTimer := TimerTick;
+  FTimer.Enabled := True;
   RefreshAll;
 end;
 
 destructor TFFPopoverForm.Destroy;
 begin
-  FBook.Free;
+  JoinConnectWorker;
+  ReleaseSession;
+  FConnectLock.Free;
+  FBridge.Free;
   inherited;
 end;
 
@@ -199,10 +258,11 @@ begin
   btnConnect.Top := 9;
   btnConnect.Width := 84;
   btnConnect.Height := 24;
-  btnConnect.Caption := 'Retry';
+  btnConnect.Caption := 'Connect';
   btnConnect.Enabled := False;
   btnConnect.ShowHint := True;
-  btnConnect.Hint := 'Retrying the brain lands with the live-connect slice.';
+  btnConnect.Hint := 'Open a session to the brain.';
+  btnConnect.OnClick := ConnectClicked;
 
   { Ask field. }
   edtAsk := TEdit.Create(Self);
@@ -398,9 +458,8 @@ end;
 
 procedure TFFPopoverForm.RefreshStatus;
 begin
-  lblStatus.Caption := FFStatusWord(FStatus,
-    FFBuddyStateWord(FBuddy.DisplayLabel));
-  case FStatus of
+  lblStatus.Caption := FBridge.StatusWord;
+  case FBridge.Connection of
     csOff:
       dotStatus.Color := clGray;
     csConnecting:
@@ -409,6 +468,39 @@ begin
       dotStatus.Color := clRed;
   else
     dotStatus.Color := clGreen;
+  end;
+end;
+
+procedure TFFPopoverForm.RefreshBrain;
+begin
+  case FBridge.Connection of
+    csConnected:
+      { The session is up; the strip only speaks while it is not. }
+      pnlBrain.Visible := False;
+    csConnecting:
+      begin
+        pnlBrain.Visible := True;
+        lblBrainNote.Caption := 'Connecting to the brain...';
+        btnConnect.Caption := 'Connect';
+        btnConnect.Enabled := False;
+      end;
+    csUnreachable:
+      begin
+        pnlBrain.Visible := True;
+        if Trim(FFailNote) <> '' then
+          lblBrainNote.Caption := 'Brain unreachable: ' + FFailNote
+        else
+          lblBrainNote.Caption := 'Brain unreachable.';
+        btnConnect.Caption := 'Retry';
+        btnConnect.Enabled := True;
+      end;
+  else
+    begin
+      pnlBrain.Visible := True;
+      lblBrainNote.Caption := 'No session yet. Notes go in the box below; press Ask to queue, Connect to start.';
+      btnConnect.Caption := 'Connect';
+      btnConnect.Enabled := True;
+    end;
   end;
 end;
 
@@ -439,7 +531,7 @@ var
   Recs: TFFTaskRecords;
   Line: TFFRecentLine;
 begin
-  Recs := FBook.Recent(FFRecentCount);
+  Recs := FBridge.Tasks.Recent(FFRecentCount);
   for I := 0 to 2 do
     if I < Length(Recs) then
     begin
@@ -467,6 +559,7 @@ end;
 procedure TFFPopoverForm.RefreshAll;
 begin
   RefreshStatus;
+  RefreshBrain;
   RefreshMode;
   RefreshRecent;
 end;
@@ -501,10 +594,282 @@ begin
 end;
 
 procedure TFFPopoverForm.AskClicked(Sender: TObject);
+var
+  Text, Err: string;
 begin
-  { The live slice sends the draft as a task request; until then say so once. }
-  MessageDlg('Sending the query to the brain lands with the live-connect slice.',
-    mtInformation, [mbOk], 0);
+  Text := Trim(edtAsk.Text);
+  edtAsk.Text := '';
+  if Text = '' then
+    Exit;
+  if (FClient <> nil) and (FBridge.Connection = csConnected) then
+  begin
+    if not FClient.SendText(Text, Err) then
+      MessageDlg('The brain refused the request: ' + Err,
+        mtWarning, [mbOk], 0);
+  end
+  else
+  { Not connected: the Bridge holds the text until a connect flushes it. }
+    FBridge.EnqueueAsk(Text);
+end;
+
+procedure TFFPopoverForm.ConnectClicked(Sender: TObject);
+var
+  Url, Err: string;
+begin
+  if (FBridge.Connection = csConnecting) or
+     (FBridge.Connection = csConnected) then
+    Exit;
+  Url := Trim(FSettings.BrainUrl);
+  if not FFCheckBrainUrl(Url, Err) then
+  begin
+    MessageDlg('Brain URL rejected: ' + Err, mtWarning, [mbOk], 0);
+    Exit;
+  end;
+  BeginConnect(Url);
+end;
+
+procedure TFFPopoverForm.BeginConnect(const AUrl: string);
+var
+  Cfg: TFFClientConfig;
+  Backs: TFFBackends;
+  Mode: TFFMode;
+  AxErr: string;
+begin
+  FFailNote := '';
+  FBridge.SetConnection(csConnecting);
+  RefreshAll;
+
+  { Windows backends on the main thread (UIA wants COM here, and VCL does not
+    initialize it). A UIA failure is not fatal: dry-run and background still
+    run without the element table. }
+  Backs.Capture := FFMakeWinCapture;
+  Backs.Ax := FFMakeWinAx(False, AxErr);
+  if Backs.Ax = nil then
+    MessageDlg('Accessibility backend unavailable: ' + AxErr,
+      mtWarning, [mbOk], 0);
+  Backs.Input := TFFWinInput.Create;
+  Backs.Probe := TFFWinProbe.Create;
+
+  if not ModeFromWire(FSettings.Mode, Mode) then
+    Mode := fmBackground;
+  Cfg.Mode := Mode;
+  Cfg.Confirm := cpDeny;
+  Cfg.Platform := 'windows';
+  Cfg.ClientName := '';
+  Cfg.BoundName := '';
+  Cfg.DriveConsent := FSettings.DriveConsent;
+  Cfg.Display := 0;
+  StartConnectWorker(AUrl, Cfg, Backs);
+end;
+
+procedure TFFPopoverForm.StartConnectWorker(const AUrl: string;
+  const ACfg: TFFClientConfig; const ABacks: TFFBackends);
+begin
+  FConnectLock.Enter;
+  try
+    FConnectReady := False;
+    FConnectOk := False;
+    FConnectClient := nil;
+    FConnectErr := '';
+  finally
+    FConnectLock.Leave;
+  end;
+
+  { Connect blocks on the wire and Start busy-polls until session.created,
+    so both run off the UI thread. The result is latched under the lock; the
+    pump timer takes it on the main thread and assigns the sink only there,
+    keeping every Bridge mutation on one thread. }
+  FFConnectWorker := TThread.CreateAnonymousThread(
+    procedure
+    var
+      T: TFFSocketTransport;
+      C: TFFClient;
+      Ok: Boolean;
+      Err: string;
+      Latch: Boolean;
+    begin
+      T := TFFSocketTransport.Create;
+      C := nil;
+      Err := '';
+      try
+        Ok := T.Connect(AUrl, Err);
+        if Ok then
+        begin
+          C := TFFClient.Create(T, ABacks, ACfg);
+          { The client owns the transport from here on; nothing frees T. }
+          Ok := C.Start(FFConnectSettleMs, Err);
+        end;
+      except
+        on E: Exception do
+        begin
+          Ok := False;
+          Err := E.Message;
+        end;
+      end;
+      Latch := Ok and (C <> nil);
+      FConnectLock.Enter;
+      try
+        FConnectReady := True;
+        FConnectOk := Latch;
+        FConnectErr := Err;
+        if Latch then
+          FConnectClient := C
+        else
+        begin
+          FConnectClient := nil;
+          if C <> nil then
+            C.Free;
+        end;
+      finally
+        FConnectLock.Leave;
+      end;
+      if not Latch then
+        T.Free;  { no interface reference is left; this slot owns it }
+    end);
+  FFConnectWorker.Start;
+end;
+
+procedure TFFPopoverForm.TimerTick(Sender: TObject);
+var
+  Client: TFFClient;
+  Ok: Boolean;
+  Err: string;
+  EventType: string;
+begin
+  if TakeConnectResult(Ok, Client, Err) then
+  begin
+    if Ok then
+      AdmitClient(Client)
+    else
+      ShowConnectFailed(Err);
+  end
+  else if FClient <> nil then
+  begin
+    { The socket transport never blocks: rrTimeout is instant, so an idle
+      pump only runs the queue drain. }
+    if not FClient.Pump(0, EventType, Err) then
+      ShowBroken(Err);
+  end;
+end;
+
+function TFFPopoverForm.TakeConnectResult(out AOk: Boolean;
+  out AClient: TFFClient; out AErr: string): Boolean;
+begin
+  Result := False;
+  AOk := False;
+  AClient := nil;
+  AErr := '';
+  FConnectLock.Enter;
+  try
+    if FConnectReady then
+    begin
+      FConnectReady := False;
+      AOk := FConnectOk;
+      AErr := FConnectErr;
+      if AOk then
+        AClient := FConnectClient;
+      FConnectOk := False;
+      FConnectClient := nil;
+      FConnectErr := '';
+      Result := True;
+    end;
+  finally
+    FConnectLock.Leave;
+  end;
+end;
+
+procedure TFFPopoverForm.AdmitClient(Client: TFFClient);
+var
+  Texts: TArray<string>;
+  SendErr: string;
+  I: Integer;
+begin
+  FClient := Client;
+  { The sink only runs on the main thread (the pump timer), so every Bridge
+    mutation stays here. }
+  FClient.FrameSink := HandleFrame;
+  FBridge.SetConnection(csConnected);
+  RefreshAll;
+
+  { Anything typed while offline goes out in order. }
+  if FBridge.FlushPending(Texts) then
+    for I := 0 to High(Texts) do
+      if not FClient.SendText(Texts[I], SendErr) then
+        MessageDlg('The queued request did not go through: ' + SendErr,
+          mtWarning, [mbOk], 0);
+end;
+
+procedure TFFPopoverForm.ShowConnectFailed(const AErr: string);
+begin
+  if Trim(AErr) <> '' then
+    FFailNote := AErr
+  else
+    FFailNote := 'the brain did not answer';
+  FBridge.SetConnection(csUnreachable);
+  RefreshAll;
+end;
+
+procedure TFFPopoverForm.ShowBroken(const AErr: string);
+begin
+  { The session died mid-flight: drop the client (which frees the socket
+    transport and joins its reader) and go back to Retry. }
+  if FClient <> nil then
+  begin
+    FClient.Free;
+    FClient := nil;
+  end;
+  if Trim(AErr) <> '' then
+    FFailNote := AErr
+  else
+    FFailNote := 'the session ended';
+  FBridge.SetConnection(csUnreachable);
+  RefreshAll;
+end;
+
+procedure TFFPopoverForm.HandleFrame(const AEnv: TFFEnvelope);
+begin
+  { Pure routing lives in the Bridge; the form never inspects payloads. }
+  if AEnv.EventType = 'task.updated' then
+    FBridge.ApplyTaskUpdated(AEnv, ModeToWire(FClient.Mode), Now)
+  else if AEnv.EventType = 'computer.label.updated' then
+    FBridge.ApplyLabelUpdated(AEnv)
+  else if AEnv.EventType = 'say' then
+    FBridge.ApplySay(AEnv);
+end;
+
+procedure TFFPopoverForm.JoinConnectWorker;
+var
+  Waited: Integer;
+begin
+  if FFConnectWorker = nil then
+    Exit;
+  if not FFConnectWorker.Finished then
+  begin
+    { Connect on loopback answers immediately and Start gives up after
+      FFConnectSettleMs, so any realistic run finishes inside this budget;
+      past it the worker is abandoned (the process is leaving anyway). }
+    Waited := 0;
+    while (not FFConnectWorker.Finished) and (Waited < 20000) do
+    begin
+      Sleep(25);
+      Inc(Waited, 25);
+    end;
+  end;
+  { The thread frees itself (FreeOnTerminate); keep no reference. }
+  FFConnectWorker := nil;
+end;
+
+procedure TFFPopoverForm.ReleaseSession;
+begin
+  if FTimer <> nil then
+    FTimer.Enabled := False;
+  if FClient <> nil then
+  begin
+    { Freeing the client releases the socket transport: shutdown closes the
+      socket and the reader thread joins within its bounded wait. }
+    FClient.Free;
+    FClient := nil;
+  end;
 end;
 
 procedure TFFPopoverForm.FormKeyDown(Sender: TObject; var Key: Word;
@@ -532,7 +897,9 @@ procedure TFFPopoverForm.FormCloseQuery(Sender: TObject;
   var CanClose: Boolean);
 begin
   CanClose := FQuitRequested;
-  if not CanClose then
+  if CanClose then
+    ReleaseSession
+  else
     Visible := False;
 end;
 

@@ -67,12 +67,17 @@ type
     procedure SendStateSilencesFrontmostWhenTargetIsNotFrontmost;
     [Test]
     procedure SendStateOmitsDriveConsentOutsideDriveMode;
+    [Test]
+    procedure SinkSeesParsedBrainFrames;
+    [Test]
+    procedure SinkDoesNotSeeSkippedOrBrokenFrames;
   end;
 
 implementation
 
 var
   GBrainId: Integer = 0;
+  GSinkSeen: string = '';
 
 { Build the client over a fresh mem pair; AB is the brain side. AFab must
   stay alive in the caller (it owns the fake objects). }
@@ -1345,6 +1350,93 @@ begin
     finally
       Env.Free;
     end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.SinkSeesParsedBrainFrames;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Err, EvType: string;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-sink');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-sink'), Err),
+      Err);
+
+    Assert.IsTrue(C.Start(1000, Err), Err);
+
+    GSinkSeen := '';
+    C.FrameSink := procedure(const AEnv: TFFEnvelope)
+      begin
+        if GSinkSeen <> '' then
+          GSinkSeen := GSinkSeen + ',';
+        GSinkSeen := GSinkSeen + AEnv.EventType;
+      end;
+
+    { An accepted frame: the sink sees the parsed envelope, then the pump
+      still handles the frame itself. }
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'text', 'hello');
+    Assert.IsTrue(B.SendText(BrainFrame('say', Data, 's-sink'), Err), Err);
+    Assert.IsTrue(C.Pump(1000, EvType, Err), Err);
+    Assert.IsTrue(EvType = 'say', 'the frame was handled');
+    Assert.IsTrue(GSinkSeen = 'say', 'the sink saw the parsed frame');
+
+    { A label frame travels the same way. }
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'label', 'Thinking');
+    Assert.IsTrue(B.SendText(
+      BrainFrame('computer.label.updated', Data, 's-sink'), Err), Err);
+    Assert.IsTrue(C.Pump(1000, EvType, Err), Err);
+    Assert.IsTrue(GSinkSeen = 'say,computer.label.updated', 'label frame seen');
+
+    { An idle pump takes nothing into the sink. }
+    Assert.IsTrue(C.Pump(1000, EvType, Err), Err);
+    Assert.IsTrue(GSinkSeen = 'say,computer.label.updated',
+      'an idle pump does not touch the sink');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.SinkDoesNotSeeSkippedOrBrokenFrames;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Err, EvType: string;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-sink2');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-sink2'),
+      Err), Err);
+
+    Assert.IsTrue(C.Start(1000, Err), Err);
+
+    GSinkSeen := '';
+    C.FrameSink := procedure(const AEnv: TFFEnvelope)
+      begin
+        GSinkSeen := AEnv.EventType;
+      end;
+
+    { A frame that is not even JSON never reaches the sink: parsing fails
+      first, and the pump reports the error. }
+    Assert.IsTrue(B.SendText('this is not json', Err));
+    Assert.IsFalse(C.Pump(1000, EvType, Err));
+    Assert.IsTrue(Err <> '', 'the parse error is reported');
+    Assert.IsTrue(GSinkSeen = '', 'the broken frame skipped the sink');
   finally
     C.Free;
   end;

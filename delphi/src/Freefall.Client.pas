@@ -52,6 +52,13 @@ type
     reads the RTL clock. }
   TFFNowFunc = reference to function(): Double;
 
+  { One parsed brain frame handed to the UI router (the popover Bridge). The
+    sink runs on the thread that calls Pump, right after a frame parses and
+    before HandleOne handles it; a malformed frame never reaches it. The GUI
+    assigns its router only after Start returns, so Bridge state changes stay
+    on the main thread. }
+  TFFFrameSink = reference to procedure(const AEnv: TFFEnvelope);
+
   TFFClient = class
   strict private
     FTransport: IFFTransport;
@@ -59,6 +66,7 @@ type
     FCfg: TFFClientConfig;
     FRunner: TFFRunner;
     FNowFn: TFFNowFunc;
+    FSink: TFFFrameSink;
     FId: UInt64;
     FSession: string;
     FHasSession: Boolean;
@@ -97,7 +105,8 @@ type
     { Receive and handle at most one frame. rrTimeout runs the queue drain
       (nothing arrived); closed -> AErr 'brain closed the session'. Returns
       False on a transport or parse error; AEventType names the handled
-      frame ('' for nothing / a skipped binary frame). }
+      frame ('' for nothing / a skipped binary frame). When FrameSink is
+      assigned, every parsed frame passes through it before HandleOne. }
     function Pump(ATimeoutMs: Cardinal; out AEventType: string;
       out AErr: string): Boolean;
 
@@ -136,6 +145,9 @@ type
     property QueueCount: Integer read GetQueueCount;
     property Guard: TFFFrameGuard read FGuard;
     property Clock: TFFNowFunc read FNowFn write FNowFn;
+    { Optional receive hook: every parsed brain frame passes here before
+      HandleOne sees it (see TFFFrameSink). Nil by default. }
+    property FrameSink: TFFFrameSink read FSink write FSink;
     property Said: TArray<string> read FSaid;
     property BrainLog: TArray<string> read FBrainLog;
     property Runner: TFFRunner read FRunner;
@@ -161,6 +173,7 @@ begin
   FRunner := TFFRunner.Create(ABackends.Input, ABackends.Ax,
     AConfig.Mode, AConfig.DriveConsent, AConfig.Platform);
   FNowFn := FFDefaultClock;
+  FSink := nil;
   FId := 0;
   FSession := '';
   FHasSession := False;
@@ -794,6 +807,8 @@ begin
         try
           Env := TFFEnvelope.Parse(Msg.Text);
           try
+            if Assigned(FSink) then
+              FSink(Env);
             AEventType := Env.EventType;
             if not HandleOne(Env, AErr) then
               Exit(False);
