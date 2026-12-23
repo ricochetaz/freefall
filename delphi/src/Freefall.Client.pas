@@ -193,6 +193,10 @@ type
     { Send draw.event kind=cleared by=user: the overlay was cleared (Esc /
       the clear-board path). False plus AErr only on a transport failure. }
     function SendDrawCleared(out AErr: string): Boolean;
+
+    { The session clock in milliseconds. Paint/overlay code shares this so mark
+      expiry lines up with what ink.draw recorded (CreatedAtMs/ExpiresAtMs). }
+    function NowMs: Int64;
   end;
 
 function FFDefaultClock: Double;
@@ -616,6 +620,11 @@ end;
 function TFFClient.SendDrawCleared(out AErr: string): Boolean;
 begin
   Result := SendDrawEvent('cleared', 'user', [], AErr);
+end;
+
+function TFFClient.NowMs: Int64;
+begin
+  Result := Round(NowSec * 1000.0);
 end;
 
 function TFFClient.InkLiveCount: Integer;

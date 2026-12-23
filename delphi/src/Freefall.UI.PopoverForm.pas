@@ -37,9 +37,10 @@ uses
   System.Classes, System.SysUtils, System.SyncObjs, System.UITypes,
   Vcl.Buttons, Vcl.Controls, Vcl.Dialogs, Vcl.ExtCtrls, Vcl.Forms,
   Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Windows, Freefall.Backend,
-  Freefall.Client, Freefall.Protocol.Envelope, Freefall.Protocol.Types,
+  Freefall.Ink, Freefall.Client, Freefall.Protocol.Envelope, Freefall.Protocol.Types,
   Freefall.Safety, Freefall.Transport, Freefall.Transport.Socket,
   Freefall.UI.Bridge, Freefall.UI.BrainProcess, Freefall.UI.Confirm,
+  Freefall.UI.Overlay,
   Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.TaskBook,
   Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
@@ -86,6 +87,12 @@ type
     FFailNote: string;
 
     FTimer: TTimer;
+
+    { Stage-7b ink overlay: layered window painting the board's live marks. }
+    FOverlay: TFFOverlay;
+    { Last live-mark count painted; -1 = nothing painted yet, so the next tick
+      forces the first overlay update. }
+    FLivePainted: Integer;
 
     { Header }
     lblBrand, lblStatus: TLabel;
@@ -162,6 +169,13 @@ type
     procedure HandleFrame(const AEnv: TFFEnvelope);
     procedure JoinConnectWorker;
     procedure ReleaseSession;
+    { Redraw the ink overlay from the board; repaints only when the live-mark
+      count changed so idle ticks stay free. }
+    procedure RefreshOverlay;
+    { Esc: wipe the overlay and tell the brain with draw.event cleared. Only
+      fires while marks are actually on screen, so the double-escape stop still
+      works when nothing is drawn. }
+    procedure InkClearPressed;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -204,6 +218,8 @@ begin
   FFailNote := '';
   FConfirmHovering := False;
   FQuitRequested := False;
+  FOverlay := nil;
+  FLivePainted := -1;
 
   BuildLayout;
   BuildTray;
@@ -223,6 +239,8 @@ destructor TFFPopoverForm.Destroy;
 begin
   JoinConnectWorker;
   ReleaseSession;
+  if FOverlay <> nil then
+    FOverlay.Free;
   FConnectLock.Free;
   FBridge.Free;
   inherited;
@@ -869,8 +887,9 @@ begin
     if not FClient.Pump(0, EventType, Err) then
       ShowBroken(Err);
   end;
-  { The pump may land new brain output (say/error); repaint while the
-    popover shows so the answer strip stays live. }
+  { Overlay redraws the board's live marks only when their count changed, so
+    mostly idle ticks cost nothing. }
+  RefreshOverlay;
   if Visible then
     RefreshAll;
 end;
@@ -915,6 +934,10 @@ begin
   { The sink only runs on the main thread (the pump timer), so every Bridge
     mutation stays here. }
   FClient.FrameSink := HandleFrame;
+  { Bring up the ink overlay for this session;Paint -1 forces a first refresh. }
+  if FOverlay = nil then
+    FOverlay := TFFOverlay.Create;
+  FLivePainted := -1;
   FBridge.SetConnection(csConnected);
   RefreshAll;
 
@@ -999,6 +1022,12 @@ begin
     FClient.Free;
     FClient := nil;
   end;
+  { Drop any drawn marks with the session so nothing lingers on screen. }
+  if FOverlay <> nil then
+  begin
+    FOverlay.ClearAll;
+    FLivePainted := 0;
+  end;
   { Stop the brain this client started (if any); Stop joins its reader threads
     and the freed handle ends the child process. }
   if FBrain <> nil then
@@ -1018,6 +1047,13 @@ begin
       Key := 0;
       btnAsk.Click;
     end;
+  end
+  else if Key = VK_ESCAPE then
+  begin
+    { Wipe the ink board; only while something is drawn, so the double-escape
+      session stop still works when nothing is on screen. }
+    Key := 0;
+    InkClearPressed;
   end;
 end;
 
@@ -1069,6 +1105,37 @@ begin
   Dec(P.y, Top + pnlBrain.Top);
   Result := (P.x >= 0) and (P.y >= 0) and
     (P.x < pnlBrain.Width) and (P.y < pnlBrain.Height);
+end;
+
+procedure TFFPopoverForm.RefreshOverlay;
+var
+  Live: TArray<TFFInkMark>;
+begin
+  if (FOverlay = nil) or (FClient = nil) then
+    Exit;
+  Live := FClient.InkBoard.Live(FClient.NowMs);
+  { Only repaint when the count changed so idle ticks cost nothing. -1 and 0
+    both differ from a first-left count, forcing the initial paint. }
+  if Length(Live) <> FLivePainted then
+  begin
+    FOverlay.UpdateMarks(Live);
+    FLivePainted := Length(Live);
+  end;
+end;
+
+procedure TFFPopoverForm.InkClearPressed;
+var
+  Err: string;
+begin
+  if (FOverlay = nil) or (FLivePainted <= 0) then
+    Exit;
+  FOverlay.ClearAll;
+  FLivePainted := 0;
+  if FClient <> nil then
+  begin
+    if not FClient.SendDrawCleared(Err) then
+      ShowBroken(Err);
+  end;
 end;
 
 procedure TFFPopoverForm.FormCloseQuery(Sender: TObject;
