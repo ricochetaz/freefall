@@ -3,10 +3,11 @@
 { Session-loop tests for Freefall.Client over FFMakeMemPair + the fake
   backends, fully headless. Mirrors the session.rs decisions: start waits
   for session.created, commands run through the queue and go out as
-  computer.command.results, confirm.reply follows the policy, user input
-  produces computer.input.nack + failed results, Paused/Listening clear the
-  queue, ax.query answers with the (still empty) element table, and the
-  wait gate holds until the injected clock moves. }
+  computer.command.results, confirm.reply follows the policy (cpPrompt
+  parks the request: settle window, hover pause, timeout = denial), user
+  input produces computer.input.nack + failed results, Paused/Listening
+  clear the queue, ax.query answers with the (still empty) element table,
+  and the wait gate holds until the injected clock moves. }
 
 interface
 
@@ -15,7 +16,7 @@ uses
   Freefall.Protocol.Types, Freefall.Protocol.Json, Freefall.Protocol.Media,
   Freefall.Protocol.Envelope, Freefall.Transport, Freefall.Safety,
   Freefall.Session, Freefall.Privacy, Freefall.Backend,
-  Freefall.Backend.Fakes, Freefall.Client;
+  Freefall.Backend.Fakes, Freefall.Client, Freefall.UI.Confirm;
 
 type
   TClientTests = class
@@ -37,6 +38,12 @@ type
     procedure ConfirmDefaultDenies;
     [Test]
     procedure ConfirmApprovePolicyApproves;
+    [Test]
+    procedure ConfirmPromptParksUntilAnswered;
+    [Test]
+    procedure ConfirmPromptExpiresIntoDenial;
+    [Test]
+    procedure ConfirmPromptHoverPausesTheCountdown;
     [Test]
     procedure UserInputInterruptNacksAndFails;
     [Test]
@@ -78,6 +85,9 @@ implementation
 var
   GBrainId: Integer = 0;
   GSinkSeen: string = '';
+  { Fixed clock for the interactive-confirm tests: the client reads it via
+    C.Clock, and the tests move GNow by hand. }
+  GNow: Double;
 
 { Build the client over a fresh mem pair; AB is the brain side. AFab must
   stay alive in the caller (it owns the fake objects). }
@@ -448,6 +458,174 @@ begin
       Assert.IsTrue(Env.EventType = 'confirm.reply');
       Assert.IsTrue(FFReadString(Env.Data, 'confirm_id', S) and (S = 'cf2'));
       Assert.IsTrue(FFReadBool(Env.Data, 'approved', Ok) and Ok);
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.ConfirmPromptParksUntilAnswered;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err, S: string;
+  Ok: Boolean;
+  Ev: TFFConfirmEvent;
+  Env: TFFEnvelope;
+  EvType: string;
+begin
+  GNow := 0.0;
+  MakeClient(C, B, Fab, fmDryRun, cpPrompt);
+  try
+    C.Clock := function(): Double
+      begin
+        Result := GNow;
+      end;
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'confirm_id', 'cf7');
+    FFWriteString(Data, 'cmd_id', 'c9');
+    FFWriteString(Data, 'summary', 'press save');
+    FFWriteNumber(Data, 'countdown_s', 5);
+    Assert.IsTrue(B.SendText(BrainFrame('confirm.request', Data, 's-42'), Err));
+
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+    Assert.IsTrue(EvType = 'confirm.request');
+    { Nothing went out yet: cpPrompt never auto-replies. }
+    Assert.IsFalse(RecvText(B, Json, Err), 'no reply while parked');
+    Assert.IsTrue(C.ConfirmPending, 'confirm parked');
+    Assert.IsTrue(C.ConfirmSummary = 'press save', 'summary kept');
+    Assert.IsTrue((C.ConfirmLeftS > 4.9) and (C.ConfirmLeftS <= 5.0),
+      'countdown intact');
+
+    { An approval inside the settle window is not the user's. }
+    GNow := 0.2;
+    Ev := C.ConfirmAnswer(True, Err);
+    Assert.IsTrue(Ev = cfeSettleIgnored, 'too-fresh approval ignored');
+    Assert.IsTrue(C.ConfirmPending, 'pill stays pending');
+    Assert.IsFalse(RecvText(B, Json, Err), 'no reply for the ignored approval');
+
+    { Past the settle window the same approval lands. }
+    GNow := 0.6;
+    Ev := C.ConfirmAnswer(True, Err);
+    Assert.IsTrue(Ev = cfeApproved, 'approval counts');
+    Assert.IsFalse(C.ConfirmPending, 'pill cleared');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'confirm.reply');
+      Assert.IsTrue(FFReadString(Env.Data, 'confirm_id', S) and (S = 'cf7'));
+      Assert.IsTrue(FFReadBool(Env.Data, 'approved', Ok) and Ok);
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.ConfirmPromptExpiresIntoDenial;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err, S: string;
+  Ok: Boolean;
+  Env: TFFEnvelope;
+  EvType: string;
+begin
+  GNow := 0.0;
+  MakeClient(C, B, Fab, fmDryRun, cpPrompt);
+  try
+    C.Clock := function(): Double
+      begin
+        Result := GNow;
+      end;
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'confirm_id', 'cf8');
+    FFWriteString(Data, 'summary', 'delete file');
+    FFWriteNumber(Data, 'countdown_s', 2);
+    Assert.IsTrue(B.SendText(BrainFrame('confirm.request', Data, 's-42'), Err));
+
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+
+    { Countdown runs out: the next pump answers "no" on the wire. }
+    GNow := 2.5;
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+    Assert.IsFalse(C.ConfirmPending, 'expired confirm is gone');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'confirm.reply');
+      Assert.IsTrue(FFReadString(Env.Data, 'confirm_id', S) and (S = 'cf8'));
+      Assert.IsTrue(FFReadBool(Env.Data, 'approved', Ok) and not Ok);
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.ConfirmPromptHoverPausesTheCountdown;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err, S: string;
+  Ok: Boolean;
+  Env: TFFEnvelope;
+  EvType: string;
+begin
+  GNow := 0.0;
+  MakeClient(C, B, Fab, fmDryRun, cpPrompt);
+  try
+    C.Clock := function(): Double
+      begin
+        Result := GNow;
+      end;
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'confirm_id', 'cf9');
+    FFWriteString(Data, 'summary', 'send email');
+    FFWriteNumber(Data, 'countdown_s', 5);
+    Assert.IsTrue(B.SendText(BrainFrame('confirm.request', Data, 's-42'), Err));
+
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+
+    { Mouse rests on the pill at t=1: the countdown freezes there. }
+    GNow := 1.0;
+    C.ConfirmHover(True);
+    GNow := 9.0;
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+    Assert.IsTrue(C.ConfirmPending, 'hovered pill does not expire');
+    Assert.IsTrue((C.ConfirmLeftS > 3.9) and (C.ConfirmLeftS < 4.1),
+      'countdown frozen at ~4s left');
+
+    { Leaving at t=9 banks the pause; the remaining 4s run out by t=13. }
+    C.ConfirmHover(False);
+    GNow := 13.0;
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+    Assert.IsFalse(C.ConfirmPending, 'expired after leaving');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'confirm.reply');
+      Assert.IsTrue(FFReadString(Env.Data, 'confirm_id', S) and (S = 'cf9'));
+      Assert.IsTrue(FFReadBool(Env.Data, 'approved', Ok) and not Ok);
     finally
       Env.Free;
     end;

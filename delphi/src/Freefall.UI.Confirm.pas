@@ -6,7 +6,9 @@
   with confirm.reply (confirm_id, approved). Pure logic only, no Win32 and no
   clock of its own: every call takes the current time. A headless client never
   shows a pill and answers via TFFConfirmPolicy (Freefall.Safety), so nothing
-  here depends on that unit.
+  here depends on that unit; the interactive client mode (cpPrompt) parks one
+  request in this flow inside TFFClient, and the desktop pill rides the same
+  semantics (hover pause, settle window, expiry as denial).
 
   Semantics ported one for one:
   - the countdown is clamped up to FFConfirmMinTotalS;

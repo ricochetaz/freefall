@@ -3,7 +3,10 @@
 { The session loop between brain and client, mirroring clients/core/src/
   session.rs: start/pump/send, the command queue drain (run_queue),
   confirm.reply policy, the ax.result answer and the user-input interrupts
-  (computer.input.nack + failed results). Owns the transport, the id counter
+  (computer.input.nack + failed results). Under cpPrompt a confirm.request
+  is parked in a TFFConfirmFlow (Freefall.UI.Confirm, pure logic): Confirm*
+  methods expose it for the pill UI, ConfirmAnswer settles it, and Pump
+  expires the countdown into a denial. Owns the transport, the id counter
   (evt_ + zero-padded hex), the session string, the finished-results batch and the
   TFFRunner. Headless by construction: everything goes through IFFTransport
   and the backend interfaces, so tests drive it over FFMakeMemPair + the
@@ -17,7 +20,7 @@ uses
   Freefall.Protocol.Schema, Freefall.Protocol.Envelope,
   Freefall.Protocol.Media, Freefall.Privacy,
   Freefall.Transport, Freefall.Session, Freefall.Safety,
-  Freefall.Runner, Freefall.Backend;
+  Freefall.Runner, Freefall.Backend, Freefall.UI.Confirm;
 
 const
   { Wire event names the loop emits or answers. The brain-side vocabulary is
@@ -65,6 +68,7 @@ type
     FBackends: TFFBackends;
     FCfg: TFFClientConfig;
     FRunner: TFFRunner;
+    FConfirm: TFFConfirmFlow;
     FNowFn: TFFNowFunc;
     FSink: TFFFrameSink;
     FId: UInt64;
@@ -91,6 +95,10 @@ type
       out AErr: string): Boolean;
     function RunQueue(out AErr: string): Boolean;
     function HandleOne(const AEnv: TFFEnvelope; out AErr: string): Boolean;
+    { Builds and sends one confirm.reply; SendFrame takes ownership of the
+      object. Used by the auto-policies, by ConfirmAnswer and by expiry. }
+    function SendConfirmReply(const AConfirmId: string; AApproved: Boolean;
+      out AErr: string): Boolean;
   public
     constructor Create(const ATransport: IFFTransport;
       const ABackends: TFFBackends; const AConfig: TFFClientConfig);
@@ -137,6 +145,22 @@ type
       AHasFrontmost: Boolean; const AFrontmost: TFFTargetBinding;
       out AErr: string): Boolean;
 
+    { Interactive confirm (cfg Confirm = cpPrompt). The client parks the
+      request in a TFFConfirmFlow; these methods are the pill's handle and
+      all read the client clock, so the caller never keeps its own. }
+    function ConfirmPending: Boolean;
+    function ConfirmSummary: string;
+    { Seconds left on the parked countdown (0 when nothing is pending). }
+    function ConfirmLeftS: Double;
+    { Mouse enters/leaves the pill: the countdown pauses while inside. }
+    procedure ConfirmHover(Inside: Boolean);
+    { The user's answer. cfeApproved/cfeDenied send confirm.reply and return
+      the event; cfeSettleIgnored (approval inside the settle window) and
+      cfeNone send nothing; AErr only carries a transport failure (then the
+      result is cfeNone). }
+    function ConfirmAnswer(AApproved: Boolean;
+      out AErr: string): TFFConfirmEvent;
+
     property Session: string read FSession;
     property HasSession: Boolean read FHasSession;
     property Mode: TFFMode read FCfg.Mode;
@@ -172,6 +196,7 @@ begin
   FCfg := AConfig;
   FRunner := TFFRunner.Create(ABackends.Input, ABackends.Ax,
     AConfig.Mode, AConfig.DriveConsent, AConfig.Platform);
+  FConfirm := TFFConfirmFlow.Create;
   FNowFn := FFDefaultClock;
   FSink := nil;
   FId := 0;
@@ -190,6 +215,7 @@ destructor TFFClient.Destroy;
 begin
   FFinished.Free;
   FGuard.Free;
+  FConfirm.Free;
   FRunner.Free;
   inherited;
 end;
@@ -536,6 +562,16 @@ begin
   Result := SendResults(AErr);
 end;
 
+function TFFClient.SendConfirmReply(const AConfirmId: string;
+  AApproved: Boolean; out AErr: string): Boolean;
+var
+  Data: TJSONObject;
+begin
+  Data := TJSONObject.Create;
+  FFWriteConfirmReply(Data, AConfirmId, AApproved);
+  Result := SendFrame(FFEventConfirmReply, Data, AErr);
+end;
+
 function TFFClient.HandleOne(const AEnv: TFFEnvelope;
   out AErr: string): Boolean;
 var
@@ -595,12 +631,20 @@ begin
   begin
     if FFReadConfirmRequest(AEnv.Data, Req) then
     begin
-      Approved := (FCfg.Confirm = cpApprove) and not FRunner.Stopped;
-      AddBrainLog('confirm ' + BoolToStr(Approved, True) + ': ' + Req.Summary);
-      Data := TJSONObject.Create;
-      FFWriteConfirmReply(Data, Req.ConfirmId, Approved);
-      if not SendFrame(FFEventConfirmReply, Data, AErr) then
-        Exit(False);
+      if FCfg.Confirm = cpPrompt then
+      begin
+        { Hand the request to the UI layer: the flow parks it (a new request
+          replaces the pending one) and the pill decides - ConfirmAnswer,
+          or the countdown expiring into a denial on the next Pump. }
+        FConfirm.Request(Req.ConfirmId, Req.Summary, Req.CountdownS, NowSec);
+      end
+      else
+      begin
+        Approved := (FCfg.Confirm = cpApprove) and not FRunner.Stopped;
+        AddBrainLog('confirm ' + BoolToStr(Approved, True) + ': ' + Req.Summary);
+        if not SendConfirmReply(Req.ConfirmId, Approved, AErr) then
+          Exit(False);
+      end;
     end;
   end
   else if ET = 'say' then
@@ -779,6 +823,12 @@ var
 begin
   AEventType := '';
   AErr := '';
+  { A parked confirmation whose countdown ran out is a denial (план:
+    таймаут = отказ). Checked before the receive so a stale pill can never
+    outlive its deadline, even while nothing arrives. }
+  if FConfirm.Pending and (FConfirm.PollDue(NowSec) = cfeExpired) then
+    if not SendConfirmReply(FConfirm.ConfirmId, False, AErr) then
+      Exit(False);
   Res := FTransport.Recv(ATimeoutMs, Msg, RecvErr);
   case Res of
     rrError:
@@ -835,6 +885,36 @@ begin
   N := Length(FPending);
   SetLength(FPending, N + 1);
   FPending[N] := AEvent;
+end;
+
+function TFFClient.ConfirmPending: Boolean;
+begin
+  Result := FConfirm.Pending;
+end;
+
+function TFFClient.ConfirmSummary: string;
+begin
+  Result := FConfirm.SummaryText;
+end;
+
+function TFFClient.ConfirmLeftS: Double;
+begin
+  Result := FConfirm.Remaining(NowSec);
+end;
+
+procedure TFFClient.ConfirmHover(Inside: Boolean);
+begin
+  FConfirm.Hover(Inside, NowSec);
+end;
+
+function TFFClient.ConfirmAnswer(AApproved: Boolean;
+  out AErr: string): TFFConfirmEvent;
+begin
+  AErr := '';
+  Result := FConfirm.Answer(AApproved, NowSec);
+  if (Result = cfeApproved) or (Result = cfeDenied) then
+    if not SendConfirmReply(FConfirm.ConfirmId, Result = cfeApproved, AErr) then
+      Result := cfeNone;
 end;
 
 end.

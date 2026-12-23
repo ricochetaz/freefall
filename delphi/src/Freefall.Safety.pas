@@ -30,9 +30,11 @@ type
   { What the session does with one observed user event. }
   TFFDecision = (ddIgnore, ddInterrupt, ddKillAll);
 
-  { The answer a client without UI gives confirm.request; deny is the Rust
-    default (ConfirmPolicy::default). }
-  TFFConfirmPolicy = (cpDeny, cpApprove);
+  { The answer to confirm.request. Both auto-answers mirror the Rust
+    ConfirmPolicy (deny is its default); cpPrompt hands the request to the
+    UI layer instead: the client parks it (TFFClient + TFFConfirmFlow) and
+    the caller answers or lets the countdown expire (timeout = denial). }
+  TFFConfirmPolicy = (cpDeny, cpApprove, cpPrompt);
 
   { Double-Escape stop: two Escapes inside the window trigger it; a later
     trigger keeps the first reason. Mirrors KillSwitch. }
