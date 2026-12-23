@@ -2,9 +2,10 @@
 
 { The event bridge: task.updated lands in the task book under
   "<session>/<task id>", computer.label.updated sets the buddy label (and the
-  display label pivots on the mic), say lines collect, the ask queue trims and
-  drains, and the header word composes connection + buddy state. Mirrors
-  AppState.swift wiring (s.events.task / .label / .say) over synthetic envelopes. }
+  display label pivots on the mic), say lines collect, error frames become the
+  problem text, ResetBrainOutput clears both, the ask queue trims and drains,
+  and the header word composes connection + buddy state. Mirrors AppState.swift
+  wiring (s.events.task / .label / .say / .error) over synthetic envelopes. }
 
 interface
 
@@ -35,6 +36,12 @@ type
     procedure StatusWordComposesConnectionAndBuddy;
     [Test]
     procedure SayLinesCollectNewestLast;
+    [Test]
+    procedure ErrorFrameFillsTheProblemText;
+    [Test]
+    procedure ResetBrainOutputClearsSayAndProblem;
+    [Test]
+    procedure ErrorFrameMissingAFieldIsRejected;
     [Test]
     procedure AskQueueTrimsSkipsBlankAndDrains;
   private
@@ -250,6 +257,78 @@ begin
   finally
     Env1.Free;
     Env2.Free;
+  end;
+end;
+
+procedure TBridgeTests.ErrorFrameFillsTheProblemText;
+var
+  Env: TFFEnvelope;
+  B: TFFBridge;
+begin
+  Env := BrainFrame('error',
+    '{"code":"stale_target","message":"element went away"}');
+  try
+    B := TFFBridge.Create;
+    try
+      Assert.IsTrue(B.ApplyError(Env), 'error applies');
+      Assert.IsTrue(B.LastErrorCode = 'stale_target', 'code kept');
+      Assert.IsTrue(B.LastErrorMessage = 'element went away', 'message kept');
+      Assert.IsTrue(B.LastErrorText = 'stale_target: element went away',
+        'one-line problem text');
+    finally
+      B.Free;
+    end;
+  finally
+    Env.Free;
+  end;
+end;
+
+procedure TBridgeTests.ResetBrainOutputClearsSayAndProblem;
+var
+  EnvSay, EnvErr: TFFEnvelope;
+  B: TFFBridge;
+begin
+  EnvSay := BrainFrame('say', '{"text":"hello"}');
+  EnvErr := BrainFrame('error', '{"code":"bad","message":"oops"}');
+  try
+    B := TFFBridge.Create;
+    try
+      Assert.IsTrue(B.ApplySay(EnvSay), 'say in');
+      Assert.IsTrue(B.ApplyError(EnvErr), 'error in');
+      Assert.IsTrue(B.LastSaid = 'hello', 'say collected');
+      Assert.IsTrue(B.LastErrorText = 'bad: oops', 'problem stored');
+      B.ResetBrainOutput;
+      Assert.IsTrue(B.LastSaid = '', 'say lines dropped');
+      Assert.IsTrue(B.LastErrorCode = '', 'code dropped');
+      Assert.IsTrue(B.LastErrorText = '', 'problem dropped');
+    finally
+      B.Free;
+    end;
+  finally
+    EnvSay.Free;
+    EnvErr.Free;
+  end;
+end;
+
+procedure TBridgeTests.ErrorFrameMissingAFieldIsRejected;
+var
+  Env: TFFEnvelope;
+  B: TFFBridge;
+begin
+  { Build the frame by hand: TFFEnvelope.Parse would reject it at the schema
+    already, so this exercises the reader's own False path. }
+  Env := TFFEnvelope.Create('error');
+  Env.AssignData(FFParseObject('{"code":"x"}'), True);
+  try
+    B := TFFBridge.Create;
+    try
+      Assert.IsFalse(B.ApplyError(Env), 'incomplete error rejected');
+      Assert.IsTrue(B.LastErrorText = '', 'nothing half-stored');
+    finally
+      B.Free;
+    end;
+  finally
+    Env.Free;
   end;
 end;
 

@@ -1,9 +1,10 @@
 ﻿unit Freefall.UI.Bridge;
 
 { The event router between a live session and the popover state, mirroring
-  AppState.swift's wiring (s.events.task / .label / .say): task.updated lands in
-  the task book under "<session>/<task id>", computer.label.updated sets the buddy
-  indicator state, and say lines collect for the answer bubble. The connection
+  AppState.swift's wiring (s.events.task / .label / .say / .error): task.updated
+  lands in the task book under "<session>/<task id>", computer.label.updated sets
+  the buddy indicator state, say lines collect for the answer bubble, and the
+  error frame becomes the problem text. The connection
   status stays here; the header word composes through Popover's FFStatusWord over
   the buddy display word. The ask queue (AppState.ask's pendingText) holds request
   text typed before the session is up; a caller that is already connected sends
@@ -25,6 +26,9 @@ type
     FConnection: TFFConnectionStatus;
     FSaid: TArray<string>;
     FPending: TArray<string>;
+    { The latest error frame of the session: code and message. }
+    FErrCode: string;
+    FErrMsg: string;
   public
     constructor Create;
     destructor Destroy; override;
@@ -40,6 +44,14 @@ type
 
     { say -> collect the line, newest last. }
     function ApplySay(const AEnv: TFFEnvelope): Boolean;
+
+    { error -> remember the latest problem (code + message). False on a bad
+      payload. }
+    function ApplyError(const AEnv: TFFEnvelope): Boolean;
+
+    { A fresh session starts clean: the problem text and the say lines
+      collected from a previous session are dropped. }
+    procedure ResetBrainOutput;
 
     procedure SetConnection(const AStatus: TFFConnectionStatus);
     procedure SetMicrophoneOpen(const AOpen: Boolean);
@@ -59,6 +71,10 @@ type
     property Connection: TFFConnectionStatus read FConnection;
     property Said: TArray<string> read FSaid;
     function LastSaid: string;
+    property LastErrorCode: string read FErrCode;
+    property LastErrorMessage: string read FErrMsg;
+    { The problem as one line: "code: message" (whichever side is set). }
+    function LastErrorText: string;
   end;
 
 implementation
@@ -136,6 +152,25 @@ begin
   Result := True;
 end;
 
+function TFFBridge.ApplyError(const AEnv: TFFEnvelope): Boolean;
+var
+  ErrRec: TFFError;
+begin
+  Result := False;
+  if not FFReadError(AEnv.Data, ErrRec) then
+    Exit;
+  FErrCode := ErrRec.Code;
+  FErrMsg := ErrRec.Message;
+  Result := True;
+end;
+
+procedure TFFBridge.ResetBrainOutput;
+begin
+  FErrCode := '';
+  FErrMsg := '';
+  SetLength(FSaid, 0);
+end;
+
 procedure TFFBridge.SetConnection(const AStatus: TFFConnectionStatus);
 begin
   FConnection := AStatus;
@@ -190,6 +225,15 @@ begin
   if Length(FSaid) = 0 then
     Exit('');
   Result := FSaid[High(FSaid)];
+end;
+
+function TFFBridge.LastErrorText: string;
+begin
+  if FErrCode = '' then
+    Exit(FErrMsg);
+  if FErrMsg = '' then
+    Exit(FErrCode);
+  Result := FErrCode + ': ' + FErrMsg;
 end;
 
 end.

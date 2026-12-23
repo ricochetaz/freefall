@@ -20,7 +20,11 @@
   a 250 ms timer then pumps the session on the main thread and routes every
   parsed frame through the pure Freefall.UI.Bridge (task/label/say/ask queue),
   so the form itself stays logic-free. Ask sends through the session when
-  connected and otherwise queues into the Bridge until the next connect. }
+  connected and otherwise queues into the Bridge until the next connect. While
+  connected the note strip doubles as the answer strip: the last say line
+  renders as the brain's answer, an error frame turns the strip red
+  ("Problem: ..."), and every admit clears both so a fresh session starts
+  clean. }
 
 interface
 
@@ -473,10 +477,31 @@ end;
 
 procedure TFFPopoverForm.RefreshBrain;
 begin
+  { Reset strip chrome first; each state re-setts what it needs. }
+  lblBrainNote.Width := 236;
+  lblBrainNote.Font.Color := clBlack;
+  btnConnect.Visible := True;
   case FBridge.Connection of
     csConnected:
-      { The session is up; the strip only speaks while it is not. }
-      pnlBrain.Visible := False;
+      { The session is up: the strip speaks only with a brain problem or the
+        last answer line; a problem outranks the answer. }
+      if Trim(FBridge.LastErrorText) <> '' then
+      begin
+        pnlBrain.Visible := True;
+        lblBrainNote.Width := 328;
+        lblBrainNote.Font.Color := clRed;
+        btnConnect.Visible := False;
+        lblBrainNote.Caption := 'Problem: ' + FBridge.LastErrorText;
+      end
+      else if Trim(FBridge.LastSaid) <> '' then
+      begin
+        pnlBrain.Visible := True;
+        lblBrainNote.Width := 328;
+        btnConnect.Visible := False;
+        lblBrainNote.Caption := FBridge.LastSaid;
+      end
+      else
+        pnlBrain.Visible := False;
     csConnecting:
       begin
         pnlBrain.Visible := True;
@@ -750,6 +775,10 @@ begin
     if not FClient.Pump(0, EventType, Err) then
       ShowBroken(Err);
   end;
+  { The pump may land new brain output (say/error); repaint while the
+    popover shows so the answer strip stays live. }
+  if Visible then
+    RefreshAll;
 end;
 
 function TFFPopoverForm.TakeConnectResult(out AOk: Boolean;
@@ -785,6 +814,9 @@ var
   I: Integer;
 begin
   FClient := Client;
+  { A fresh session starts clean: the previous session's answer lines and
+    problem text go away. }
+  FBridge.ResetBrainOutput;
   { The sink only runs on the main thread (the pump timer), so every Bridge
     mutation stays here. }
   FClient.FrameSink := HandleFrame;
@@ -834,7 +866,9 @@ begin
   else if AEnv.EventType = 'computer.label.updated' then
     FBridge.ApplyLabelUpdated(AEnv)
   else if AEnv.EventType = 'say' then
-    FBridge.ApplySay(AEnv);
+    FBridge.ApplySay(AEnv)
+  else if AEnv.EventType = 'error' then
+    FBridge.ApplyError(AEnv);
 end;
 
 procedure TFFPopoverForm.JoinConnectWorker;
