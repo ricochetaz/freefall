@@ -779,6 +779,9 @@ begin
   { The bundled ink overlay is present in the GUI build, so the client may
     draw - declare the draw capability. }
   Cfg.InkOverlay := True;
+  { Voice playback (WASAPI/SAPI) is not wired yet (stage 8c), so the client
+    cannot honour voice_out: keep the capability off and the brain silent. }
+  Cfg.VoiceOut := False;
   StartConnectWorker(AUrl, Cfg, Backs);
 end;
 

@@ -28,6 +28,7 @@ const
   FFEventSessionCreate = 'session.create';
   FFEventSessionCreated = 'session.created';
   FFEventInputTextAppend = 'input.text.append';
+  FFEventInputAudioEnd = 'input.audio.end';
   FFEventCommands = 'computer.commands';
   FFEventCommandResults = 'computer.command.results';
   FFEventInputNack = 'computer.input.nack';
@@ -55,6 +56,11 @@ type
       ink.draw marks, so it declares the draw capability. False drops it and
       the brain only sends point + the four v1 lines. }
     InkOverlay: Boolean;
+    { True when a voice-out path is wired (WASAPI/SAPI playback, stage 8c): the
+      client declares voice.out so the brain may stream voice_out frames. The
+      bytes still need a sink to land (VoiceSink); this only advertises the
+      ability. False keeps the brain silent and the wire unchanged. }
+    VoiceOut: Boolean;
     { The display captures run on. 0 -> the first display the backend lists. }
     Display: Cardinal;
   end;
@@ -70,6 +76,12 @@ type
     on the main thread. }
   TFFFrameSink = reference to procedure(const AEnv: TFFEnvelope);
 
+  { A voice_out media frame (kind 3) handed to the playback layer. APcm is the
+    raw PCM16 24 kHz mono payload (little-endian samples) exactly as it arrived;
+    the sink decodes or feeds it to WASAPI/SAPI. Runs on the Pump thread, like
+    the frame sink. Nil by default, so frames without a sink are dropped. }
+  TFFVoiceSink = reference to procedure(const APcm: TBytes);
+
   TFFClient = class
   strict private
     FTransport: IFFTransport;
@@ -79,6 +91,7 @@ type
     FConfirm: TFFConfirmFlow;
     FNowFn: TFFNowFunc;
     FSink: TFFFrameSink;
+    FVoiceSink: TFFVoiceSink;
     FId: UInt64;
     FSession: string;
     FHasSession: Boolean;
@@ -104,6 +117,10 @@ type
       out AErr: string): Boolean;
     function RunQueue(out AErr: string): Boolean;
     function HandleOne(const AEnv: TFFEnvelope; out AErr: string): Boolean;
+    { Splits a binary media frame and, when it is a voice_out (kind 3) with a
+      sink assigned, hands the PCM payload to VoiceSink. Anything else is
+      dropped; a malformed frame is dropped too. Never fails. }
+    procedure RouteVoice(const ABytes: TBytes);
     { Builds and sends one confirm.reply; SendFrame takes ownership of the
       object. Used by the auto-policies, by ConfirmAnswer and by expiry. }
     function SendConfirmReply(const AConfirmId: string; AApproved: Boolean;
@@ -138,6 +155,16 @@ type
     { Mirrors session.rs send_text: posts input.text.append carrying the
       given text. False plus AErr only on a schema or transport failure. }
     function SendText(const AText: string; out AErr: string): Boolean;
+
+    { Push-to-talk audio uplink (stage 8): one audio_in media frame (kind 2),
+      PCM16 24 kHz mono little-endian samples packed in APcm. Bumps the frame
+      seq like a screen capture. False plus AErr only on a transport failure. }
+    function SendAudio(const APcm: TBytes; out AErr: string): Boolean;
+
+    { Marks the end of a spoken utterance: input.audio.end (empty data). The
+      brain runs STT on everything sent since the previous end. False plus AErr
+      on a schema or transport failure. }
+    function SendAudioEnd(out AErr: string): Boolean;
 
     { Grab one frame and send it with its metadata (session::capture_once):
       refresh the layout, plan, grab, guard, bump seq, send the binary, the
@@ -185,6 +212,9 @@ type
     { Optional receive hook: every parsed brain frame passes here before
       HandleOne sees it (see TFFFrameSink). Nil by default. }
     property FrameSink: TFFFrameSink read FSink write FSink;
+    { Optional voice_out receive hook (see TFFVoiceSink). Nil by default, so a
+      voice_out frame with no sink is dropped on the floor. }
+    property VoiceSink: TFFVoiceSink read FVoiceSink write FVoiceSink;
     property Said: TArray<string> read FSaid;
     property BrainLog: TArray<string> read FBrainLog;
     property Runner: TFFRunner read FRunner;
@@ -225,6 +255,7 @@ begin
   FConfirm := TFFConfirmFlow.Create;
   FNowFn := FFDefaultClock;
   FSink := nil;
+  FVoiceSink := nil;
   FId := 0;
   FSession := '';
   FHasSession := False;
@@ -401,6 +432,35 @@ begin
   Data := TJSONObject.Create;
   FFWriteString(Data, 'text', AText);
   Result := SendFrame(FFEventInputTextAppend, Data, AErr);
+end;
+
+{ Push-to-talk uplink: one audio_in media frame (kind 2). Mirrors the screen
+  capture's binary send (bump seq, kind, PCM payload). No privacy guard here -
+  the mic is the user's own channel, not a screen region. SendFrame-free: the
+  bytes go straight onto the transport. }
+function TFFClient.SendAudio(const APcm: TBytes; out AErr: string): Boolean;
+var
+  Header: TFFMediaHeader;
+  Bytes: TBytes;
+begin
+  AErr := '';
+  Inc(FSeq);
+  Header.Kind := MediaKindToByte(mtAudioIn);
+  Header.Ts := NowSec;
+  Header.Seq := FSeq;
+  Bytes := FFFrame(Header.Kind, Header, APcm);
+  Result := FTransport.SendBinary(Bytes, AErr);
+end;
+
+{ input.audio.end: empty data tells the brain the utterance is over, so it runs
+  STT on everything sent since the previous end. SendFrame takes Data. }
+function TFFClient.SendAudioEnd(out AErr: string): Boolean;
+var
+  Data: TJSONObject;
+begin
+  AErr := '';
+  Data := TJSONObject.Create;
+  Result := SendFrame(FFEventInputAudioEnd, Data, AErr);
 end;
 
 { session::capture_once: one frame end to end - layout refresh, plan, grab,
@@ -823,6 +883,14 @@ begin
     Caps[High(Caps)] := 'draw';
   end;
 
+  { A wired voice-out path (stage 8c playback) lets the brain stream voice_out.
+    Off by default: the brain stays silent and the wire is unchanged. }
+  if FCfg.VoiceOut then
+  begin
+    SetLength(Caps, Length(Caps) + 1);
+    Caps[High(Caps)] := 'voice.out';
+  end;
+
   InfoList := FBackends.Capture.Displays;
 
   { The brain reads frame geometry off the first listed display until frame
@@ -943,7 +1011,12 @@ begin
           Exit(False);
         end;
       ikBinary:
-        Exit(True);   { agent voice: not in this skeleton }
+        begin
+          { voice_out (kind 3) hands its PCM to the playback sink; every other
+            media kind is ignored. A bad frame never breaks the session. }
+          RouteVoice(Msg.Bytes);
+          Exit(True);
+        end;
     else
       begin
         try
@@ -968,6 +1041,20 @@ begin
       end;
     end;
   end;
+end;
+
+{ Split a binary media frame and route a voice_out payload to the sink. Any
+  other kind, a malformed frame, or a missing sink is a silent drop: one bad
+  voice frame must never tear down the session. }
+procedure TFFClient.RouteVoice(const ABytes: TBytes);
+var
+  Header: TFFMediaHeader;
+  Payload: TBytes;
+begin
+  if not FFSplitFrame(ABytes, Header, Payload) then
+    Exit;
+  if (Header.Kind = MediaKindToByte(mtVoiceOut)) and Assigned(FVoiceSink) then
+    FVoiceSink(Payload);
 end;
 
 procedure TFFClient.InjectUserEvent(const AEvent: TFFUserEvent);

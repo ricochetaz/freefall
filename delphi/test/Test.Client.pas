@@ -84,6 +84,16 @@ type
     procedure SinkSeesParsedBrainFrames;
     [Test]
     procedure SinkDoesNotSeeSkippedOrBrokenFrames;
+    [Test]
+    procedure AudioInGoesOutAsBinaryFrame;
+    [Test]
+    procedure AudioEndSendsEmptyInputAudioEnd;
+    [Test]
+    procedure VoiceOutFrameFeedsTheSink;
+    [Test]
+    procedure OtherBinaryFramesAreIgnored;
+    [Test]
+    procedure VoiceOutCapabilityJoinsTheList;
   end;
 
 implementation
@@ -91,6 +101,10 @@ implementation
 var
   GBrainId: Integer = 0;
   GSinkSeen: string = '';
+  { Captured voice_out payload for the sink tests: how many times the sink
+    fired and the bytes it last received. }
+  GVoiceCalls: Integer = 0;
+  GVoicePcm: TBytes;
   { Fixed clock for the interactive-confirm tests: the client reads it via
     C.Clock, and the tests move GNow by hand. }
   GNow: Double;
@@ -101,7 +115,7 @@ procedure MakeClient(out AClient: TFFClient; out AB: IFFTransport;
   out AFab: TFFFakeBackends; AMode: TFFMode; AConfirm: TFFConfirmPolicy;
   const ABoundName: string = ''; AHasTarget: Boolean = False;
   ADisplay: Cardinal = 1; AConsent: Boolean = False;
-  AInkOverlay: Boolean = False);
+  AInkOverlay: Boolean = False; AVoiceOut: Boolean = False);
 var
   A: IFFTransport;
   Cfg: TFFClientConfig;
@@ -119,6 +133,7 @@ begin
   Cfg.DriveConsent := AConsent;
   Cfg.Display := ADisplay;
   Cfg.InkOverlay := AInkOverlay;
+  Cfg.VoiceOut := AVoiceOut;
   AClient := TFFClient.Create(A, AFab.Backends, Cfg);
 end;
 
@@ -1623,6 +1638,220 @@ begin
     Assert.IsFalse(C.Pump(1000, EvType, Err));
     Assert.IsTrue(Err <> '', 'the parse error is reported');
     Assert.IsTrue(GSinkSeen = '', 'the broken frame skipped the sink');
+  finally
+    C.Free;
+  end;
+end;
+
+{ Stage 8 audio plumbing (headless): audio_in uplink, input.audio.end, and the
+  voice_out receive sink. The Rust reference leaves all three as no-ops, so this
+  is Delphi-original wiring tested purely over the mem pair. }
+procedure TClientTests.AudioInGoesOutAsBinaryFrame;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Header: TFFMediaHeader;
+  Payload, Pcm: TBytes;
+  I: Integer;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-aud');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-aud'), Err),
+      Err);
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);  { drain session.create }
+
+    Pcm := FFEncodePcm16([0, 1000, -1000, 32767]);
+    Assert.IsTrue(C.SendAudio(Pcm, Err), Err);
+    Assert.IsTrue(Err = '');
+
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary frame');
+    Assert.IsTrue(FFSplitFrame(Msg.Bytes, Header, Payload), 'media header');
+    Assert.IsTrue(Header.Kind = 2, 'audio_in kind');
+    Assert.IsTrue(Header.Seq = 1, 'first binary bumps seq to 1');
+    Assert.IsTrue(Header.Ts > 0, 'timestamp set');
+    Assert.IsTrue(Length(Payload) = Length(Pcm), 'payload length matches');
+    for I := 0 to High(Pcm) do
+      Assert.IsTrue(Payload[I] = Pcm[I], 'payload byte ' + IntToStr(I));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.AudioEndSendsEmptyInputAudioEnd;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Env: TFFEnvelope;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-aud2');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-aud2'), Err),
+      Err);
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);  { drain session.create }
+
+    Assert.IsTrue(C.SendAudioEnd(Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'input.audio.end', 'event name');
+      Assert.IsTrue(Env.Data <> nil, 'data field present');
+      Assert.IsTrue(Env.Data.Count = 0, 'data is the empty object');
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.VoiceOutFrameFeedsTheSink;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err, EvType: string;
+  Header: TFFMediaHeader;
+  Frame, Pcm: TBytes;
+  I: Integer;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-voz');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-voz'), Err),
+      Err);
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);  { drain session.create }
+
+    GVoiceCalls := 0;
+    SetLength(GVoicePcm, 0);
+    C.VoiceSink := procedure(const APcm: TBytes)
+      begin
+        Inc(GVoiceCalls);
+        GVoicePcm := APcm;
+      end;
+
+    Pcm := FFEncodePcm16([7, -7, 32767]);
+    Header.Kind := 3;   { voice_out }
+    Header.Ts := 123;
+    Header.Seq := 9;
+    Frame := FFFrame(Header.Kind, Header, Pcm);
+    Assert.IsTrue(B.SendBinary(Frame, Err), Err);
+
+    Assert.IsTrue(C.Pump(1000, EvType, Err), Err);
+    Assert.IsTrue(GVoiceCalls = 1, 'the sink fired once');
+    Assert.IsTrue(Length(GVoicePcm) = Length(Pcm), 'payload size round-trips');
+    for I := 0 to High(Pcm) do
+      Assert.IsTrue(GVoicePcm[I] = Pcm[I], 'payload byte ' + IntToStr(I));
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.OtherBinaryFramesAreIgnored;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err, EvType: string;
+  Header: TFFMediaHeader;
+  Frame, Pay, Malformed: TBytes;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-ign');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-ign'), Err),
+      Err);
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);  { drain session.create }
+
+    GVoiceCalls := 0;
+    C.VoiceSink := procedure(const APcm: TBytes)
+      begin
+        Inc(GVoiceCalls);
+      end;
+
+    { A screen-frame binary (kind 1) is not voice: dropped, sink untouched. }
+    SetLength(Pay, 2);
+    Pay[0] := $FF;
+    Pay[1] := $FE;
+    Header.Kind := 1;
+    Header.Ts := 5;
+    Header.Seq := 2;
+    Frame := FFFrame(Header.Kind, Header, Pay);
+    Assert.IsTrue(B.SendBinary(Frame, Err), Err);
+    Assert.IsTrue(C.Pump(1000, EvType, Err), Err);
+    Assert.IsTrue(GVoiceCalls = 0, 'screen frame did not reach the voice sink');
+
+    { A truncated frame is silently dropped; the pump survives it. }
+    SetLength(Malformed, 1);
+    Malformed[0] := 0;
+    Assert.IsTrue(B.SendBinary(Malformed, Err), Err);
+    Assert.IsTrue(C.Pump(1000, EvType, Err), Err);
+    Assert.IsTrue(GVoiceCalls = 0, 'malformed frame did not reach the sink');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.VoiceOutCapabilityJoinsTheList;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  Caps: TJSONArray;
+  Found: Boolean;
+  I: Integer;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, '', False, 1, False, False, True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-vozcap');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-vozcap'),
+      Err), Err);
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'session.create', 'event name');
+      Assert.IsTrue(FFReadArray(Env.Data, 'capabilities', Caps),
+        'capabilities array');
+      Assert.IsTrue(Caps.Count = 2, 'ax.query + voice.out');
+      Found := False;
+      for I := 0 to Caps.Count - 1 do
+        if (Caps.Items[I] as TJSONString).Value = 'voice.out' then
+          Found := True;
+      Assert.IsTrue(Found, 'voice.out is advertised');
+    finally
+      Env.Free;
+    end;
   finally
     C.Free;
   end;
