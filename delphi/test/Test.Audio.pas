@@ -52,6 +52,10 @@ type
     procedure DeviceStartFailurePropagates;
     [Test]
     procedure StartTwiceIsRejected;
+    [Test]
+    procedure EmptyChunkIsDroppedAndStreamSurvives;
+    [Test]
+    procedure BadRateChunkIsDroppedAndStreamSurvives;
   end;
 
 implementation
@@ -336,6 +340,85 @@ begin
     Assert.IsTrue(Err <> '', 'error message present');
     Assert.IsTrue(Mic.StartCount = 1, 'device started once');
     Assert.IsTrue(Cap.Running, 'still running');
+  finally
+    Cap.Free;
+  end;
+end;
+
+procedure TFFVoiceCaptureTests.EmptyChunkIsDroppedAndStreamSurvives;
+var
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Sent: TArray<TBytes>;
+  EndCount: Integer;
+  Err: string;
+  EmptyPcm: TBytes;
+begin
+  Mic := TFakeAudioIn.Create;
+  Sent := nil;
+  EndCount := 0;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      AErr := '';
+      SetLength(Sent, Length(Sent) + 1);
+      Sent[High(Sent)] := APcm;
+      Result := True;
+    end,
+    function(out AErr: string): Boolean
+    begin
+      AErr := '';
+      Inc(EndCount);
+      Result := True;
+    end);
+  try
+    Assert.IsTrue(Cap.Start(Err), 'start ok');
+    Mic.Push(EmptyPcm, 48000);  { empty payload: nothing to send }
+    Assert.IsTrue(Length(Sent) = 0, 'empty chunk sends nothing');
+    Assert.IsTrue(Cap.Running, 'stream still alive after empty chunk');
+    Mic.Push(FFEncodePcm16([0, 1000, 2000, 3000]), 48000);
+    Assert.IsTrue(Length(Sent) = 1, 'next real chunk still flows');
+    Cap.Stop(Err);
+    Assert.IsTrue(EndCount = 1, 'utterance closed once');
+  finally
+    Cap.Free;
+  end;
+end;
+
+procedure TFFVoiceCaptureTests.BadRateChunkIsDroppedAndStreamSurvives;
+var
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Sent: TArray<TBytes>;
+  EndCount: Integer;
+  Err: string;
+begin
+  Mic := TFakeAudioIn.Create;
+  Sent := nil;
+  EndCount := 0;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      AErr := '';
+      SetLength(Sent, Length(Sent) + 1);
+      Sent[High(Sent)] := APcm;
+      Result := True;
+    end,
+    function(out AErr: string): Boolean
+    begin
+      AErr := '';
+      Inc(EndCount);
+      Result := True;
+    end);
+  try
+    Assert.IsTrue(Cap.Start(Err), 'start ok');
+    Mic.Push(FFEncodePcm16([1, 2, 3, 4]), 0);  { rate 0: resample rejects }
+    Assert.IsTrue(Length(Sent) = 0, 'bad-rate chunk sends nothing');
+    Assert.IsTrue(Cap.Running, 'stream still alive after bad rate');
+    Mic.Push(FFEncodePcm16([0, 1000, 2000, 3000]), 48000);
+    Assert.IsTrue(Length(Sent) = 1, 'next real chunk still flows');
+    Cap.Stop(Err);
+    Assert.IsTrue(EndCount = 1, 'utterance closed once');
   finally
     Cap.Free;
   end;
