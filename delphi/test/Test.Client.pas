@@ -16,7 +16,8 @@ uses
   Freefall.Protocol.Types, Freefall.Protocol.Json, Freefall.Protocol.Media,
   Freefall.Protocol.Envelope, Freefall.Transport, Freefall.Safety,
   Freefall.Session, Freefall.Privacy, Freefall.Backend,
-  Freefall.Backend.Fakes, Freefall.Client, Freefall.UI.Confirm;
+  Freefall.Backend.Fakes, Freefall.Client, Freefall.Audio.Capture,
+  Freefall.UI.Confirm;
 
 type
   TClientTests = class
@@ -94,6 +95,8 @@ type
     procedure OtherBinaryFramesAreIgnored;
     [Test]
     procedure VoiceOutCapabilityJoinsTheList;
+    [Test]
+    procedure VoiceUplinkFlowsThroughTheCapture;
   end;
 
 implementation
@@ -1853,6 +1856,75 @@ begin
       Env.Free;
     end;
   finally
+    C.Free;
+  end;
+end;
+
+{ Stage 8 end to end: a fake mic feeds TFFVoiceCapture, which resamples and
+  pushes through the real client onto the wire. Assert the audio_in binary
+  frame and the input.audio.end close both land on the brain side. This ties
+  the 8a plumbing and the 8b capture seam together over the mem pair. }
+procedure TClientTests.VoiceUplinkFlowsThroughTheCapture;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Data: TJSONObject;
+  Json, Err: string;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Header: TFFMediaHeader;
+  Payload: TBytes;
+  Dec: TArray<Integer>;
+  Env: TFFEnvelope;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  Mic := TFakeAudioIn.Create;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      Result := C.SendAudio(APcm, AErr);
+    end,
+    function(out AErr: string): Boolean
+    begin
+      Result := C.SendAudioEnd(AErr);
+    end);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-vup');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-vup'),
+      Err), Err);
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);  { drain session.create }
+
+    Assert.IsTrue(Cap.Start(Err), Err);
+    { 48k chunk -> resampled to 24k: [0,1000,2000,3000] -> [0,2000]. }
+    Mic.Push(FFEncodePcm16([0, 1000, 2000, 3000]), 48000);
+
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary frame');
+    Assert.IsTrue(FFSplitFrame(Msg.Bytes, Header, Payload), 'media header');
+    Assert.IsTrue(Header.Kind = 2, 'audio_in kind');
+    Assert.IsTrue(Header.Seq = 1, 'first binary bumps seq to 1');
+    FFDecodePcm16(Payload, 0, Dec);
+    Assert.IsTrue(Length(Dec) = 2, 'resampled to two samples');
+    Assert.IsTrue((Dec[0] = 0) and (Dec[1] = 2000), 'resampled values');
+
+    Cap.Stop(Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'input.audio.end', 'event name');
+      Assert.IsTrue(Env.Data <> nil, 'data field present');
+      Assert.IsTrue(Env.Data.Count = 0, 'data is the empty object');
+    finally
+      Env.Free;
+    end;
+  finally
+    Cap.Free;
     C.Free;
   end;
 end;
