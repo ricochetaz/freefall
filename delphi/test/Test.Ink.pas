@@ -37,6 +37,10 @@ type
     [Test]
     procedure LiveReturnsSurvivorsInOrder;
     [Test]
+    procedure SameSetComparesEveryField;
+    [Test]
+    procedure CountAloneMissesTheSwap;
+    [Test]
     procedure ParserRectFoldsBox;
     [Test]
     procedure ParserCircleRadiusBecomesWidth;
@@ -229,6 +233,61 @@ begin
     Assert.IsTrue((S[0].X = 10) and (S[1].X = 30), 'order kept');
   finally
     B.Free;
+  end;
+end;
+
+procedure TInkTests.SameSetComparesEveryField;
+var
+  A, B: TArray<TFFInkMark>;
+  M: TFFInkMark;
+begin
+  SetLength(A, 0);
+  SetLength(B, 0);
+  Assert.IsTrue(FFInkSameSet(A, B), 'empty equals empty');
+
+  M := MakeMark(isRect, 5, 100, 2000);
+  SetLength(A, 1);
+  A[0] := M;
+  SetLength(B, 1);
+  B[0] := M;
+  Assert.IsTrue(FFInkSameSet(A, B), 'same mark');
+
+  B[0].X := 6;
+  Assert.IsFalse(FFInkSameSet(A, B), 'X differs');
+  B[0] := M;
+  B[0].Text := 'hi';
+  Assert.IsFalse(FFInkSameSet(A, B), 'Text differs');
+  B[0] := M;
+  B[0].Color.A := 128;
+  Assert.IsFalse(FFInkSameSet(A, B), 'Color differs');
+  B[0] := M;
+  B[0].ExpiresAtMs := 3000;
+  Assert.IsFalse(FFInkSameSet(A, B), 'expiry differs');
+  B[0] := M;
+  SetLength(B, 0);
+  Assert.IsFalse(FFInkSameSet(A, B), 'length differs');
+end;
+
+procedure TInkTests.CountAloneMissesTheSwap;
+var
+  Board: TFFInkBoard;
+  OldS, NewS: TArray<TFFInkMark>;
+  M: TFFInkMark;
+begin
+  Board := TFFInkBoard.Create;
+  try
+    M := MakeMark(isRect, 1, 0, 1000);
+    Board.Add(M);
+    M := MakeMark(isRect, 2, 1000, 2000);
+    OldS := Board.Live(999);
+    Board.Add(M);
+    NewS := Board.Live(1000);
+    Assert.IsTrue(Length(OldS) = 1, 'old mark alive before its deadline');
+    Assert.IsTrue(Length(NewS) = 1, 'new mark alive after the swap');
+    Assert.IsTrue(not FFInkSameSet(OldS, NewS),
+      'count equal, set changed - the overlay must repaint');
+  finally
+    Board.Free;
   end;
 end;
 

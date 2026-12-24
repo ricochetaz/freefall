@@ -93,6 +93,9 @@ type
     { Last live-mark count painted; -1 = nothing painted yet, so the next tick
       forces the first overlay update. }
     FLivePainted: Integer;
+    { The live set behind the last paint; RefreshOverlay repaints when the
+      set differs, not merely when the count does. }
+    FLiveLast: TArray<TFFInkMark>;
 
     { Header }
     lblBrand, lblStatus: TLabel;
@@ -890,7 +893,7 @@ begin
     if not FClient.Pump(0, EventType, Err) then
       ShowBroken(Err);
   end;
-  { Overlay redraws the board's live marks only when their count changed, so
+  { Overlay redraws the board's live marks only when the live set changed, so
     mostly idle ticks cost nothing. }
   RefreshOverlay;
   if Visible then
@@ -937,10 +940,12 @@ begin
   { The sink only runs on the main thread (the pump timer), so every Bridge
     mutation stays here. }
   FClient.FrameSink := HandleFrame;
-  { Bring up the ink overlay for this session;Paint -1 forces a first refresh. }
+  { Bring up the ink overlay for this session; the empty FLiveLast against a
+    live board forces the first refresh. }
   if FOverlay = nil then
     FOverlay := TFFOverlay.Create;
   FLivePainted := -1;
+  SetLength(FLiveLast, 0);
   FBridge.SetConnection(csConnected);
   RefreshAll;
 
@@ -1030,6 +1035,7 @@ begin
   begin
     FOverlay.ClearAll;
     FLivePainted := 0;
+    SetLength(FLiveLast, 0);
   end;
   { Stop the brain this client started (if any); Stop joins its reader threads
     and the freed handle ends the child process. }
@@ -1117,11 +1123,13 @@ begin
   if (FOverlay = nil) or (FClient = nil) then
     Exit;
   Live := FClient.InkBoard.Live(FClient.NowMs);
-  { Only repaint when the count changed so idle ticks cost nothing. -1 and 0
-    both differ from a first-left count, forcing the initial paint. }
-  if Length(Live) <> FLivePainted then
+  { Repaint when the live set changed, not just when the count did: a mark
+    expiring exactly as another arrives keeps the count but swaps what is on
+    screen. Idle sets compare equal, so idle ticks still cost nothing. }
+  if not FFInkSameSet(Live, FLiveLast) then
   begin
     FOverlay.UpdateMarks(Live);
+    FLiveLast := Live;
     FLivePainted := Length(Live);
   end;
 end;
@@ -1134,6 +1142,7 @@ begin
     Exit;
   FOverlay.ClearAll;
   FLivePainted := 0;
+  SetLength(FLiveLast, 0);
   if FClient <> nil then
   begin
     if not FClient.SendDrawCleared(Err) then

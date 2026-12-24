@@ -68,6 +68,13 @@ type
     function Count: Integer;
   end;
 
+{ Whether two live sets hold the same marks in the same order. The overlay
+  repaints only when this flips, so a mark expiring exactly as another one
+  arrives still repaints: both sets keep the same count, but what is on
+  screen differs. Boards are append-only and Live keeps that order, so a
+  position-wise compare is exact. }
+function FFInkSameSet(const A, B: TArray<TFFInkMark>): Boolean;
+
 { Named colors from the protocol x-draw table (case-insensitive) or hex
   '#RRGGBB' / '#RRGGBBAA'. False on anything else - the caller decides what a
   bad color means (default or reject). }
@@ -235,6 +242,26 @@ end;
 function TFFInkBoard.Count: Integer;
 begin
   Result := Length(FMarks);
+end;
+
+function FFInkSameSet(const A, B: TArray<TFFInkMark>): Boolean;
+var
+  I: Integer;
+begin
+  if Length(A) <> Length(B) then
+    Exit(False);
+  for I := 0 to High(A) do
+    if (A[I].Shape <> B[I].Shape) or
+      (A[I].X <> B[I].X) or (A[I].Y <> B[I].Y) or
+      (A[I].X2 <> B[I].X2) or (A[I].Y2 <> B[I].Y2) or
+      (A[I].W <> B[I].W) or (A[I].H <> B[I].H) or
+      (A[I].Text <> B[I].Text) or
+      (A[I].Color.R <> B[I].Color.R) or (A[I].Color.G <> B[I].Color.G) or
+      (A[I].Color.B <> B[I].Color.B) or (A[I].Color.A <> B[I].Color.A) or
+      (A[I].CreatedAtMs <> B[I].CreatedAtMs) or
+      (A[I].ExpiresAtMs <> B[I].ExpiresAtMs) then
+      Exit(False);
+  Result := True;
 end;
 
 { ---- ink.draw -> mark ---- }
