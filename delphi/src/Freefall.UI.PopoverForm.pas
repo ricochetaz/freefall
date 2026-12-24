@@ -773,6 +773,9 @@ begin
   Cfg.BoundName := '';
   Cfg.DriveConsent := FSettings.DriveConsent;
   Cfg.Display := 0;
+  { The bundled ink overlay is present in the GUI build, so the client may
+    draw - declare the draw capability. }
+  Cfg.InkOverlay := True;
   StartConnectWorker(AUrl, Cfg, Backs);
 end;
 

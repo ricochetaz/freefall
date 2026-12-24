@@ -51,6 +51,10 @@ type
     ClientName: string;  { '' -> FF_CLIENT_NAME }
     BoundName: string;   { '' -> full screen, else the Private target app }
     DriveConsent: Boolean;
+    { True when the bundled ink overlay is present: the client can render
+      ink.draw marks, so it declares the draw capability. False drops it and
+      the brain only sends point + the four v1 lines. }
+    InkOverlay: Boolean;
     { The display captures run on. 0 -> the first display the backend lists. }
     Display: Cardinal;
   end;
@@ -808,6 +812,15 @@ begin
   begin
     SetLength(Caps, 1);
     Caps[0] := 'ax.query';
+  end;
+
+  { The bundled ink overlay renders ink.draw marks, so the client declares the
+    draw capability. draw.visible stays off: the overlay layer is excluded from
+    capture (WDA_EXCLUDEFROMCAPTURE), so the model never sees its own marks. }
+  if FCfg.InkOverlay then
+  begin
+    SetLength(Caps, Length(Caps) + 1);
+    Caps[High(Caps)] := 'draw';
   end;
 
   InfoList := FBackends.Capture.Displays;

@@ -63,6 +63,8 @@ type
     [Test]
     procedure DrawClearedSendsTheEvent;
     [Test]
+    procedure DrawCapabilityWhenOverlayBundled;
+    [Test]
     procedure SayAndErrorAreRecorded;
     [Test]
     procedure CaptureOnceFullScreenSendsBinaryAndMeta;
@@ -98,7 +100,8 @@ var
 procedure MakeClient(out AClient: TFFClient; out AB: IFFTransport;
   out AFab: TFFFakeBackends; AMode: TFFMode; AConfirm: TFFConfirmPolicy;
   const ABoundName: string = ''; AHasTarget: Boolean = False;
-  ADisplay: Cardinal = 1; AConsent: Boolean = False);
+  ADisplay: Cardinal = 1; AConsent: Boolean = False;
+  AInkOverlay: Boolean = False);
 var
   A: IFFTransport;
   Cfg: TFFClientConfig;
@@ -115,6 +118,7 @@ begin
   Cfg.BoundName := ABoundName;
   Cfg.DriveConsent := AConsent;
   Cfg.Display := ADisplay;
+  Cfg.InkOverlay := AInkOverlay;
   AClient := TFFClient.Create(A, AFab.Backends, Cfg);
 end;
 
@@ -1674,6 +1678,45 @@ begin
       Assert.IsTrue(Env.EventType = 'draw.event');
       Assert.IsTrue(FFReadString(Env.Data, 'kind', S) and (S = 'cleared'));
       Assert.IsTrue(FFReadString(Env.Data, 'by', S) and (S = 'user'));
+    finally
+      Env.Free;
+    end;
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.DrawCapabilityWhenOverlayBundled;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  Caps: TJSONArray;
+begin
+  { Same start as StartSendsCreateAndStoresSession, but the ink overlay is
+    bundled, so the client declares the draw capability. }
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, '', False, 1, False, True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-draw');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-draw'),
+      Err), Err);
+    Assert.IsTrue(C.Start(1000, Err), Err);
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(FFReadArray(Env.Data, 'capabilities', Caps),
+        'capabilities array');
+      Assert.IsTrue(Caps.Count = 2, 'ax.query + draw');
+      Assert.IsTrue((Caps.Items[0] as TJSONString).Value = 'ax.query',
+        'first capability is ax.query');
+      Assert.IsTrue((Caps.Items[1] as TJSONString).Value = 'draw',
+        'second capability is draw');
     finally
       Env.Free;
     end;
