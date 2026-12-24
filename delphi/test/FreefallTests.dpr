@@ -9,6 +9,7 @@ uses
   DUnitX.Loggers.Console,
   DUnitX.Loggers.XML.NUnit,
   Test.Types,
+  Test.Audio,
   Test.Ink,
   Test.InkRender,
   Test.Json,
@@ -47,6 +48,7 @@ begin
     TDUnitX.CheckCommandLine;
     TDUnitX.Options.ExitBehavior := TDUnitXExitBehavior.Continue;
     TDUnitX.RegisterTestFixture(TTypesTests);
+    TDUnitX.RegisterTestFixture(TAudioTests);
     TDUnitX.RegisterTestFixture(TInkTests);
     TDUnitX.RegisterTestFixture(TInkRenderTests);
     TDUnitX.RegisterTestFixture(TJsonTests);
