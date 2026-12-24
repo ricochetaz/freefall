@@ -56,6 +56,7 @@ uses
   Freefall.Backend.Win.Capture.Window,
   Freefall.Backend.Win.WindowList,
   Freefall.Backend.Win.Probe,
+  Freefall.Backend.Win.Audio,
   Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Hooks,
   Freefall.Backend.Win.Input,
