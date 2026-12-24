@@ -78,6 +78,27 @@ type
     function LetGo(out AReleased: TFFStringArray; out AErr: string): Boolean;
   end;
 
+  { One chunk of microphone audio: little-endian PCM16 mono at ARate Hz. }
+  TFFAudioChunk = record
+    Rate: Integer;
+    Pcm: TBytes;
+  end;
+
+  TFFAudioChunkHook = reference to procedure(const AChunk: TFFAudioChunk);
+
+  { Microphone capture for the voice uplink (push-to-talk). Chunks stream to
+    the hook until Stop; the client resamples each one to the voice target
+    rate before sending it. The real device is a later slice; fakes stand in
+    for it here. }
+  IFFAudioIn = interface
+    ['{9C1D4E7B-5A28-4F31-B6E0-7D8C2A9F41B3}']
+    { Begin streaming; chunks flow to AHook at the device rate until Stop.
+      False + AErr when the device cannot start. }
+    function Start(const AHook: TFFAudioChunkHook; out AErr: string): Boolean;
+    { Stop streaming and release the device; safe when not running. }
+    procedure Stop;
+  end;
+
   { Every OS seam a client needs, so the session is OS-neutral. }
   TFFBackends = record
     Capture: IFFCapture;

@@ -49,6 +49,7 @@ begin
     TDUnitX.Options.ExitBehavior := TDUnitXExitBehavior.Continue;
     TDUnitX.RegisterTestFixture(TTypesTests);
     TDUnitX.RegisterTestFixture(TAudioTests);
+    TDUnitX.RegisterTestFixture(TFFVoiceCaptureTests);
     TDUnitX.RegisterTestFixture(TInkTests);
     TDUnitX.RegisterTestFixture(TInkRenderTests);
     TDUnitX.RegisterTestFixture(TJsonTests);

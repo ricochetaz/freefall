@@ -1,14 +1,16 @@
 ﻿unit Test.Audio;
 
 { Resampler tests: pure PCM16 mono resampling to the voice target rate, plus
-  the little-endian byte wire wrapper. Headless - no Win32, runs on the
-  console harness. Mirrors the stage 8b core that the WASAPI capture will feed. }
+  the little-endian byte wire wrapper; and the push-to-talk orchestrator
+  (TFFVoiceCapture) driven through a fake mic. Headless - no Win32, runs on
+  the console harness. Mirrors the stage 8b core + capture seam. }
 
 interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, Freefall.Audio.Resample,
-  Freefall.Protocol.Media;
+  Freefall.Audio.Capture, Freefall.Protocol.Media, Freefall.Backend,
+  Freefall.Backend.Fakes;
 
 type
   [TestFixture]
@@ -33,6 +35,23 @@ type
     procedure LeWrapperIdentityAtTargetRate;
     [Test]
     procedure LeWrapperDownsamplesToTarget;
+  end;
+
+  { Push-to-talk orchestrator: a fake mic feeds chunks, the orchestrator
+    resamples and sends them, and Stop closes the utterance once. }
+  [TestFixture]
+  TFFVoiceCaptureTests = class
+  public
+    [Test]
+    procedure StartFeedsResampledChunks;
+    [Test]
+    procedure StopClosesTheUtteranceOnce;
+    [Test]
+    procedure LateChunkAfterStopIsIgnored;
+    [Test]
+    procedure DeviceStartFailurePropagates;
+    [Test]
+    procedure StartTwiceIsRejected;
   end;
 
 implementation
@@ -133,6 +152,193 @@ begin
   FFDecodePcm16(Out, 0, Dec);
   Assert.IsTrue(Length(Dec) = 2, '48k -> 24k halves the samples');
   Assert.IsTrue((Dec[0] = 0) and (Dec[1] = 2000), 'downsampled values');
+end;
+
+procedure TFFVoiceCaptureTests.StartFeedsResampledChunks;
+var
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Sent: TArray<TBytes>;
+  EndCount: Integer;
+  Err: string;
+  Dec: TArray<Integer>;
+begin
+  Mic := TFakeAudioIn.Create;
+  Sent := nil;
+  EndCount := 0;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      AErr := '';
+      SetLength(Sent, Length(Sent) + 1);
+      Sent[High(Sent)] := APcm;
+      Result := True;
+    end,
+    function(out AErr: string): Boolean
+    begin
+      AErr := '';
+      Inc(EndCount);
+      Result := True;
+    end);
+  try
+    Assert.IsTrue(Cap.Start(Err), 'start ok');
+    Assert.IsTrue(Cap.Running, 'running after start');
+    Mic.Push(FFEncodePcm16([0, 1000, 2000, 3000]), 48000);
+    Assert.IsTrue(Length(Sent) = 1, 'one frame sent');
+    FFDecodePcm16(Sent[0], 0, Dec);
+    Assert.IsTrue(Length(Dec) = 2, 'resampled to target length');
+    Assert.IsTrue((Dec[0] = 0) and (Dec[1] = 2000), 'resampled values');
+    Cap.Stop(Err);
+    Assert.IsFalse(Cap.Running, 'not running after stop');
+    Assert.IsTrue(EndCount = 1, 'utterance closed once');
+  finally
+    Cap.Free;
+  end;
+end;
+
+procedure TFFVoiceCaptureTests.StopClosesTheUtteranceOnce;
+var
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Sent: TArray<TBytes>;
+  EndCount: Integer;
+  Err: string;
+begin
+  Mic := TFakeAudioIn.Create;
+  Sent := nil;
+  EndCount := 0;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      AErr := '';
+      SetLength(Sent, Length(Sent) + 1);
+      Sent[High(Sent)] := APcm;
+      Result := True;
+    end,
+    function(out AErr: string): Boolean
+    begin
+      AErr := '';
+      Inc(EndCount);
+      Result := True;
+    end);
+  try
+    Assert.IsTrue(Cap.Start(Err), 'start ok');
+    Cap.Stop(Err);
+    Cap.Stop(Err);
+    Assert.IsTrue(EndCount = 1, 'closed exactly once across two stops');
+    Assert.IsFalse(Cap.Running, 'not running');
+  finally
+    Cap.Free;
+  end;
+end;
+
+procedure TFFVoiceCaptureTests.LateChunkAfterStopIsIgnored;
+var
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Sent: TArray<TBytes>;
+  EndCount: Integer;
+  Err: string;
+begin
+  Mic := TFakeAudioIn.Create;
+  Sent := nil;
+  EndCount := 0;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      AErr := '';
+      SetLength(Sent, Length(Sent) + 1);
+      Sent[High(Sent)] := APcm;
+      Result := True;
+    end,
+    function(out AErr: string): Boolean
+    begin
+      AErr := '';
+      Inc(EndCount);
+      Result := True;
+    end);
+  try
+    Assert.IsTrue(Cap.Start(Err), 'start ok');
+    Cap.Stop(Err);
+    Mic.Push(FFEncodePcm16([1, 2, 3, 4]), 48000);
+    Assert.IsTrue(Length(Sent) = 0, 'nothing sent after stop');
+    Assert.IsTrue(EndCount = 1, 'utterance closed once');
+  finally
+    Cap.Free;
+  end;
+end;
+
+procedure TFFVoiceCaptureTests.DeviceStartFailurePropagates;
+var
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Sent: TArray<TBytes>;
+  EndCount: Integer;
+  Err: string;
+begin
+  Mic := TFakeAudioIn.Create;
+  Mic.FailStart := True;
+  Sent := nil;
+  EndCount := 0;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      AErr := '';
+      SetLength(Sent, Length(Sent) + 1);
+      Sent[High(Sent)] := APcm;
+      Result := True;
+    end,
+    function(out AErr: string): Boolean
+    begin
+      AErr := '';
+      Inc(EndCount);
+      Result := True;
+    end);
+  try
+    Assert.IsFalse(Cap.Start(Err), 'start fails when device refuses');
+    Assert.IsTrue(Err <> '', 'error message present');
+    Assert.IsFalse(Cap.Running, 'not running after failed start');
+    Assert.IsTrue(Length(Sent) = 0, 'nothing sent');
+    Assert.IsTrue(EndCount = 0, 'utterance not closed');
+  finally
+    Cap.Free;
+  end;
+end;
+
+procedure TFFVoiceCaptureTests.StartTwiceIsRejected;
+var
+  Mic: TFakeAudioIn;
+  Cap: TFFVoiceCapture;
+  Sent: TArray<TBytes>;
+  EndCount: Integer;
+  Err: string;
+begin
+  Mic := TFakeAudioIn.Create;
+  Sent := nil;
+  EndCount := 0;
+  Cap := TFFVoiceCapture.Create(Mic,
+    function(const APcm: TBytes; out AErr: string): Boolean
+    begin
+      AErr := '';
+      SetLength(Sent, Length(Sent) + 1);
+      Sent[High(Sent)] := APcm;
+      Result := True;
+    end,
+    function(out AErr: string): Boolean
+    begin
+      AErr := '';
+      Inc(EndCount);
+      Result := True;
+    end);
+  try
+    Assert.IsTrue(Cap.Start(Err), 'first start ok');
+    Assert.IsFalse(Cap.Start(Err), 'second start rejected');
+    Assert.IsTrue(Err <> '', 'error message present');
+    Assert.IsTrue(Mic.StartCount = 1, 'device started once');
+    Assert.IsTrue(Cap.Running, 'still running');
+  finally
+    Cap.Free;
+  end;
 end;
 
 end.

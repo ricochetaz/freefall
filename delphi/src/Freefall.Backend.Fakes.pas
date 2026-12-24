@@ -96,6 +96,25 @@ type
     procedure AddAlive(APid: Cardinal; AStartTime: UInt64);
   end;
 
+  { Microphone fake: records starts and stops, can be told to refuse, and
+    lets a test push scripted chunks through the hook as if the device
+    produced them. Push is a no-op once stopped. }
+  TFakeAudioIn = class(TInterfacedObject, IFFAudioIn)
+  private
+    FHook: TFFAudioChunkHook;
+    FRunning: Boolean;
+  public
+    FailStart: Boolean;
+    StartCount: Integer;
+    StopCount: Integer;
+    function Start(const AHook: TFFAudioChunkHook; out AErr: string): Boolean;
+    procedure Stop;
+    { Deliver a chunk at ARate through the hook, as if the device produced
+      it. Dropped when not running. }
+    procedure Push(const APcm: TBytes; ARate: Integer);
+    property Running: Boolean read FRunning;
+  end;
+
   { All four fakes plus the boxed backends, so a test can inspect any of them. }
   TFFFakeBackends = record
     Backends: TFFBackends;
@@ -381,6 +400,40 @@ end;
 procedure TFakeProbe.AddAlive(APid: Cardinal; AStartTime: UInt64);
 begin
   Alive.AddOrSetValue(APid, AStartTime);
+end;
+
+{ TFakeAudioIn }
+
+function TFakeAudioIn.Start(const AHook: TFFAudioChunkHook;
+  out AErr: string): Boolean;
+begin
+  Inc(StartCount);
+  AErr := '';
+  if FailStart then
+  begin
+    AErr := 'fake mic refused to start';
+    Exit(False);
+  end;
+  FHook := AHook;
+  FRunning := True;
+  Result := True;
+end;
+
+procedure TFakeAudioIn.Stop;
+begin
+  Inc(StopCount);
+  FRunning := False;
+end;
+
+procedure TFakeAudioIn.Push(const APcm: TBytes; ARate: Integer);
+var
+  Chunk: TFFAudioChunk;
+begin
+  if (not FRunning) or (not Assigned(FHook)) then
+    Exit;
+  Chunk.Rate := ARate;
+  Chunk.Pcm := APcm;
+  FHook(Chunk);
 end;
 
 { factory }
