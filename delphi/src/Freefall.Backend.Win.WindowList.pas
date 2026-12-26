@@ -116,13 +116,19 @@ begin
 end;
 
 function FFEnumerateTopWindows(out AWindows: TArray<TFFTopWindow>): Integer;
+var
+  I: Integer;
 begin
   FEnumCount := 0;
   SetLength(FEnumBuf, 0);
   EnumWindows(@CollectWindow, 0);
   SetLength(AWindows, FEnumCount);
-  if FEnumCount > 0 then
-    Move(FEnumBuf[0], AWindows[0], FEnumCount * SizeOf(TFFTopWindow));
+  { Element-wise copy, not Move: TFFTopWindow.Title is a managed string.
+    Move would alias the same string buffers into both arrays without a
+    reference increment, so whichever array finalizes first frees the
+    titles and the other is left with dangling pointers (double free). }
+  for I := 0 to FEnumCount - 1 do
+    AWindows[I] := FEnumBuf[I];
   Result := FEnumCount;
 end;
 

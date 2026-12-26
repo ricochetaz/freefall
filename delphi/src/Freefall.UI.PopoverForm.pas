@@ -919,7 +919,13 @@ begin
     { The socket transport never blocks: rrTimeout is instant, so an idle
       pump only runs the queue drain. }
     if not FClient.Pump(0, EventType, Err) then
-      ShowBroken(Err);
+      ShowBroken(Err)
+    else
+    { The brain works from the frames the client sends: CaptureTick keeps
+      the stream flowing (once a second by the client clock, the reference
+      client's rhythm), so the brain never waits for its first frame.
+      Capture errors surface through the task result, never here. }
+      FClient.CaptureTick(Err);
   end;
   { Overlay redraws the board's live marks only when the live set changed, so
     mostly idle ticks cost nothing. }

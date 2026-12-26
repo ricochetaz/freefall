@@ -105,6 +105,10 @@ type
     FSeqLock: TCriticalSection;
     FGuard: TFFFrameGuard;
     FGuardBound: Boolean;
+    { Last capture instant gating CaptureTick, in the client clock's units.
+      The constructor starts it below zero so the very first pump tick is
+      due on any clock base. }
+    FCaptureAt: Double;
     FInk: TFFInkBoard;
     function NowSec: Double;
     function GetStopped: Boolean;
@@ -179,6 +183,16 @@ type
       grab and serialization failures. }
     function CaptureOnce(out AErr: string): Boolean;
 
+    { Keeps the session's frame stream flowing: the brain waits for frames of
+      every task, so a connected client must keep sending them. At most one
+      capture per FFCaptureIntervalSec of the client clock - the reference
+      client's once-per-second rhythm - so a UI timer may call this on every
+      tick without hammering the grab. True only when a frame went out this
+      call. False when the session is not live (not started or stopped) or
+      it is not yet time; a refused one-shot is silent like CaptureOnce (no
+      AErr); transport and grab failures arrive exactly like CaptureOnce. }
+    function CaptureTick(out AErr: string): Boolean;
+
     { Mirrors session.rs send_state: a client.state frame naming the held keys,
       the pointer position, and the frontmost app (the bound target's name, only
       when that exact instance is frontmost; another app's name is never sent).
@@ -242,6 +256,12 @@ function FFDefaultClock: Double;
 
 implementation
 
+const
+  { The pace of the GUI frame pump: one screen frame per second, the rhythm
+    of the reference client loop (clients/core/src/runner.rs wait_for_task).
+    In the client clock's units, seconds. }
+  FFCaptureIntervalSec = 1.0;
+
 function FFDefaultClock: Double;
 begin
   { Days since 0001-01-01 -> seconds of wall clock. }
@@ -272,6 +292,7 @@ begin
   FSeqLock := TCriticalSection.Create;
   FGuard := nil;
   FGuardBound := False;
+  FCaptureAt := -FFCaptureIntervalSec;
   FInk := TFFInkBoard.Create;
 end;
 
@@ -633,6 +654,27 @@ begin
       Exit;
   end;
   Result := True;
+end;
+
+{ The GUI frame pump: the brain needs frames from the moment a task starts
+  and on every turn, so a connected session keeps them flowing - one capture
+  per FFCaptureIntervalSec, spaced by the client clock. The stamp moves
+  before the grab, so a capture that fails is not retried before the next
+  interval either. }
+function TFFClient.CaptureTick(out AErr: string): Boolean;
+var
+  NowV: Double;
+begin
+  AErr := '';
+  Result := False;
+  { No session yet, or stopped: the brain is not waiting for frames. }
+  if Stopped or (not FHasSession) then
+    Exit;
+  NowV := NowSec;
+  if NowV - FCaptureAt < FFCaptureIntervalSec then
+    Exit;
+  FCaptureAt := NowV;
+  Result := CaptureOnce(AErr);
 end;
 
 { run_queue: poll the user first, then run the head command until a wait

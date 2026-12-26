@@ -76,6 +76,10 @@ type
     [Test]
     procedure CaptureOnceBoundPublishesTheElementTable;
     [Test]
+    procedure CaptureTickSendsOneFramePerSecond;
+    [Test]
+    procedure CaptureTickSkipsWhenNoSession;
+    [Test]
     procedure SendStateCarriesHeldPointerAndFrontmostForTheBoundTarget;
     [Test]
     procedure SendStateSilencesFrontmostWhenTargetIsNotFrontmost;
@@ -1432,6 +1436,103 @@ begin
     finally
       Env.Free;
     end;
+  finally
+    C.Free;
+  end;
+end;
+
+{ ------- capture: CaptureTick (the GUI frame pump) ------- }
+
+{ The pump matches the reference rhythm: one frame per second of the client
+  clock. The first tick is due at once, an early retry sits out, and once a
+  second passes the next tick goes with the following seq. }
+procedure TClientTests.CaptureTickSendsOneFramePerSecond;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Json, Err: string;
+  Env: TFFEnvelope;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  Header: TFFMediaHeader;
+  Payload: TBytes;
+  I: Int64;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    GNow := 0.0;
+    C.Clock := function(): Double
+      begin
+        Result := GNow;
+      end;
+
+    { First tick: binary frame + meta, seq 1. }
+    Assert.IsTrue(C.CaptureTick(Err), Err);
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary frame');
+    Assert.IsTrue(FFSplitFrame(Msg.Bytes, Header, Payload), 'media header');
+    Assert.IsTrue(Header.Kind = Byte(mtScreenFrame), 'screen frame kind');
+    Assert.IsTrue(Header.Seq = 1, 'seq 1');
+
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'media.frame.meta', 'meta event');
+      Assert.IsTrue(FFReadInt(Env.Data, 'seq', I) and (I = 1), 'meta seq 1');
+    finally
+      Env.Free;
+    end;
+
+    { Half an interval later: not due yet, the wire stays quiet. }
+    GNow := 0.5;
+    Assert.IsFalse(C.CaptureTick(Err));
+    Assert.IsTrue(Err = '', 'not due is silent');
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue(R = rrTimeout, 'nothing sent early');
+
+    { A full interval after the last frame: due again, seq 2. }
+    GNow := 1.0;
+    Assert.IsTrue(C.CaptureTick(Err), Err);
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary again');
+    Assert.IsTrue(FFSplitFrame(Msg.Bytes, Header, Payload), 'media header');
+    Assert.IsTrue(Header.Seq = 2, 'seq 2');
+  finally
+    C.Free;
+  end;
+end;
+
+{ A client without a session stays off the wire: the pump does nothing
+  before session.created has been answered. }
+procedure TClientTests.CaptureTickSkipsWhenNoSession;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Err: string;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    GNow := 5.0;
+    C.Clock := function(): Double
+      begin
+        Result := GNow;
+      end;
+    Assert.IsFalse(C.CaptureTick(Err), 'no session, no frame');
+    Assert.IsTrue(Err = '', 'silently skipped');
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue(R = rrTimeout, 'nothing on the wire');
   finally
     C.Free;
   end;

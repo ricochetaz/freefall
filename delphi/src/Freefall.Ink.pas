@@ -232,11 +232,17 @@ begin
 end;
 
 function TFFInkBoard.Live(ANowMs: Int64): TArray<TFFInkMark>;
+var
+  I: Integer;
 begin
   Prune(ANowMs);
   SetLength(Result, Length(FMarks));
-  if Length(FMarks) > 0 then
-    Move(FMarks[0], Result[0], Length(FMarks) * SizeOf(TFFInkMark));
+  { Element-wise copy, not Move: TFFInkMark.Text is a managed string. Move
+    would alias the same string buffers into both arrays without a reference
+    increment, so dropping the returned set would free marks the board still
+    owns (double free). }
+  for I := 0 to High(FMarks) do
+    Result[I] := FMarks[I];
 end;
 
 function TFFInkBoard.Count: Integer;
