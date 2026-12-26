@@ -95,13 +95,14 @@ end;
 
 function StringField(const Name: string; Req: Boolean = False;
   Nullable: Boolean = False; MaxLen: Integer = 0;
-  const Values: string = ''): TFFField;
+  const Values: string = ''; MinLen: Integer = 0): TFFField;
 begin
   SetField(Result, Name, fkString);
   Result.Required := Req;
   Result.Nullable := Nullable;
   Result.MaxLen := MaxLen;
   Result.Values := Values;
+  Result.MinLen := MinLen;
 end;
 
 function Text1To(const Name: string; const MaxLen: Integer): TFFField;
@@ -221,8 +222,8 @@ begin
 
   Add('Display', '', [
     SeqField('id', True),
-    CountField('width_pt', True),
-    CountField('height_pt', True),
+    NumberField('width_pt', True, False, False, 0, True),
+    NumberField('height_pt', True, False, False, 0, True),
     NumberField('scale', True, False, False, 0, True, 0, False, True),
     ArrField('origin', True, akNumber, '', 2, 2)
   ]);
@@ -370,8 +371,8 @@ begin
 
   Add('RoutineStep', '', [
     StringField('action', True, False, 0, 'press,focus,type,plan'),
-    StringField('role', False, False, 64),
-    StringField('label', False, False, 200),
+    StringField('role', False, False, 64, '', 1),
+    StringField('label', False, False, 200, '', 1),
     NumberField('word', False, False, True, 1, True, 512, True)
   ]);
 
@@ -382,7 +383,7 @@ begin
   ]);
 
   Add('Routine', '', [
-    StringField('name', True, False, 80),
+    Text1To('name', 80),
     ObjField('plan', True, False, 'RoutinePlan')
   ]);
 

@@ -19,6 +19,9 @@ type
     [Test] procedure DisplayScaleMustBeGreaterThanZero;
     [Test] procedure SpeechFallbackFlagIsAcceptedOnError;
     [Test] procedure SpokenFlagIsAcceptedOnTextInput;
+    [Test] procedure RoutineStepTextsMustNotBeEmpty;
+    [Test] procedure RoutineNameMustNotBeEmpty;
+    [Test] procedure DisplaySizeMayBeFractional;
   end;
 
 implementation
@@ -208,6 +211,134 @@ begin
     Assert.AreEqual('', Err);
   finally
     Data.Free;
+  end;
+end;
+
+{ Protocol lockstep: RoutineStep.role and .label carry minLength 1 - an empty
+  string is rejected, a non-empty one is accepted. }
+procedure TSchemaTests.RoutineStepTextsMustNotBeEmpty;
+var
+  Step: TJSONObject;
+  Err: string;
+begin
+  Step := TJSONObject.Create;
+  try
+    Step.AddPair('action', TJSONString.Create('press'));
+    Step.AddPair('role', TJSONString.Create(''));
+    Assert.IsFalse(FFCheckObject('RoutineStep', Step, Err));
+    Assert.IsTrue(Err <> '');
+  finally
+    Step.Free;
+  end;
+
+  Step := TJSONObject.Create;
+  try
+    Step.AddPair('action', TJSONString.Create('press'));
+    Step.AddPair('role', TJSONString.Create('AXButton'));
+    Step.AddPair('label', TJSONString.Create(''));
+    Assert.IsFalse(FFCheckObject('RoutineStep', Step, Err));
+    Assert.IsTrue(Err <> '');
+  finally
+    Step.Free;
+  end;
+
+  Step := TJSONObject.Create;
+  try
+    Step.AddPair('action', TJSONString.Create('press'));
+    Step.AddPair('role', TJSONString.Create('AXButton'));
+    Step.AddPair('label', TJSONString.Create('Export'));
+    Assert.IsTrue(FFCheckObject('RoutineStep', Step, Err));
+    Assert.AreEqual('', Err);
+  finally
+    Step.Free;
+  end;
+end;
+
+{ Protocol lockstep: a routine name carries minLength 1 (max 80) - empty is
+  rejected, a valid one is accepted. }
+procedure TSchemaTests.RoutineNameMustNotBeEmpty;
+var
+  Routine: TJSONObject;
+  Plan: TJSONObject;
+  Steps: TJSONArray;
+  Step: TJSONObject;
+  Err: string;
+begin
+  Routine := TJSONObject.Create;
+  try
+    Plan := TJSONObject.Create;
+    Plan.AddPair('request', TJSONString.Create('export'));
+    Plan.AddPair('target', TJSONString.Create('FixtureApp'));
+    Steps := TJSONArray.Create;
+    Step := TJSONObject.Create;
+    Step.AddPair('action', TJSONString.Create('press'));
+    Steps.AddElement(Step);
+    Plan.AddPair('steps', Steps);
+    Routine.AddPair('name', TJSONString.Create(''));
+    Routine.AddPair('plan', Plan);
+    Assert.IsFalse(FFCheckObject('Routine', Routine, Err));
+    Assert.IsTrue(Err <> '');
+  finally
+    Routine.Free;
+  end;
+
+  Routine := TJSONObject.Create;
+  try
+    Plan := TJSONObject.Create;
+    Plan.AddPair('request', TJSONString.Create('export'));
+    Plan.AddPair('target', TJSONString.Create('FixtureApp'));
+    Steps := TJSONArray.Create;
+    Step := TJSONObject.Create;
+    Step.AddPair('action', TJSONString.Create('press'));
+    Steps.AddElement(Step);
+    Plan.AddPair('steps', Steps);
+    Routine.AddPair('name', TJSONString.Create('weekly report'));
+    Routine.AddPair('plan', Plan);
+    Assert.IsTrue(FFCheckObject('Routine', Routine, Err));
+    Assert.AreEqual('', Err);
+  finally
+    Routine.Free;
+  end;
+end;
+
+{ Protocol lockstep: Display.width_pt/height_pt are number (not integer) with
+  minimum 0 - fractional sizes pass, negatives fail. }
+procedure TSchemaTests.DisplaySizeMayBeFractional;
+var
+  Disp: TJSONObject;
+  Orig: TJSONArray;
+  Err: string;
+begin
+  Orig := TJSONArray.Create;
+  Orig.AddElement(TJSONNumber.Create(0));
+  Orig.AddElement(TJSONNumber.Create(0));
+  Disp := TJSONObject.Create;
+  Disp.AddPair('id', TJSONNumber.Create(1));
+  Disp.AddPair('width_pt', TJSONNumber.Create(1280.5));
+  Disp.AddPair('height_pt', TJSONNumber.Create(800.5));
+  Disp.AddPair('scale', TJSONNumber.Create(1));
+  Disp.AddPair('origin', Orig);
+  try
+    Assert.IsTrue(FFCheckObject('Display', Disp, Err));
+    Assert.AreEqual('', Err);
+  finally
+    Disp.Free;
+  end;
+
+  Orig := TJSONArray.Create;
+  Orig.AddElement(TJSONNumber.Create(0));
+  Orig.AddElement(TJSONNumber.Create(0));
+  Disp := TJSONObject.Create;
+  Disp.AddPair('id', TJSONNumber.Create(1));
+  Disp.AddPair('width_pt', TJSONNumber.Create(-1));
+  Disp.AddPair('height_pt', TJSONNumber.Create(800));
+  Disp.AddPair('scale', TJSONNumber.Create(1));
+  Disp.AddPair('origin', Orig);
+  try
+    Assert.IsFalse(FFCheckObject('Display', Disp, Err));
+    Assert.IsTrue(Err <> '');
+  finally
+    Disp.Free;
   end;
 end;
 
