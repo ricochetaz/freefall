@@ -171,18 +171,16 @@ begin
   Sent := nil;
   EndCount := 0;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
       AErr := '';
       SetLength(Sent, Length(Sent) + 1);
       Sent[High(Sent)] := APcm;
-      Result := True;
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
       AErr := '';
       Inc(EndCount);
-      Result := True;
     end);
   try
     Assert.IsTrue(Cap.Start(Err), 'start ok');
@@ -212,18 +210,16 @@ begin
   Sent := nil;
   EndCount := 0;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
       AErr := '';
       SetLength(Sent, Length(Sent) + 1);
       Sent[High(Sent)] := APcm;
-      Result := True;
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
       AErr := '';
       Inc(EndCount);
-      Result := True;
     end);
   try
     Assert.IsTrue(Cap.Start(Err), 'start ok');
@@ -248,18 +244,16 @@ begin
   Sent := nil;
   EndCount := 0;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
       AErr := '';
       SetLength(Sent, Length(Sent) + 1);
       Sent[High(Sent)] := APcm;
-      Result := True;
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
       AErr := '';
       Inc(EndCount);
-      Result := True;
     end);
   try
     Assert.IsTrue(Cap.Start(Err), 'start ok');
@@ -285,18 +279,16 @@ begin
   Sent := nil;
   EndCount := 0;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
       AErr := '';
       SetLength(Sent, Length(Sent) + 1);
       Sent[High(Sent)] := APcm;
-      Result := True;
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
       AErr := '';
       Inc(EndCount);
-      Result := True;
     end);
   try
     Assert.IsFalse(Cap.Start(Err), 'start fails when device refuses');
@@ -321,18 +313,16 @@ begin
   Sent := nil;
   EndCount := 0;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
       AErr := '';
       SetLength(Sent, Length(Sent) + 1);
       Sent[High(Sent)] := APcm;
-      Result := True;
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
       AErr := '';
       Inc(EndCount);
-      Result := True;
     end);
   try
     Assert.IsTrue(Cap.Start(Err), 'first start ok');
@@ -358,18 +348,16 @@ begin
   Sent := nil;
   EndCount := 0;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
       AErr := '';
       SetLength(Sent, Length(Sent) + 1);
       Sent[High(Sent)] := APcm;
-      Result := True;
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
       AErr := '';
       Inc(EndCount);
-      Result := True;
     end);
   try
     Assert.IsTrue(Cap.Start(Err), 'start ok');
@@ -397,18 +385,16 @@ begin
   Sent := nil;
   EndCount := 0;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
       AErr := '';
       SetLength(Sent, Length(Sent) + 1);
       Sent[High(Sent)] := APcm;
-      Result := True;
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
       AErr := '';
       Inc(EndCount);
-      Result := True;
     end);
   try
     Assert.IsTrue(Cap.Start(Err), 'start ok');

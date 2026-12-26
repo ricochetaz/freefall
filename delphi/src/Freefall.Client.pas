@@ -16,7 +16,7 @@ interface
 
 uses
   System.SysUtils, System.Generics.Collections, System.Json,
-  Freefall.Protocol.Types, Freefall.Protocol.Json,
+  System.SyncObjs, Freefall.Protocol.Types, Freefall.Protocol.Json,
   Freefall.Protocol.Schema, Freefall.Protocol.Envelope,
   Freefall.Protocol.Media, Freefall.Privacy,
   Freefall.Transport, Freefall.Session, Freefall.Safety,
@@ -100,6 +100,9 @@ type
     FFinished: TList<TFFCommandResult>;
     FPending: TArray<TFFUserEvent>;
     FSeq: Cardinal;
+    { Media sequence counter: SendAudio runs on the WASAPI capture thread and
+      CaptureOnce on the UI thread, so the increment is serialized. }
+    FSeqLock: TCriticalSection;
     FGuard: TFFFrameGuard;
     FGuardBound: Boolean;
     FInk: TFFInkBoard;
@@ -110,6 +113,8 @@ type
     procedure AddBrainLog(const AText: string);
     function SendFrame(const AEvent: string; AData: TJSONObject;
       out AErr: string): Boolean;
+    { The next media sequence number; safe from any thread. }
+    function NextSeq: Cardinal;
     function SendResults(out AErr: string): Boolean;
     function SendNack(const AInterrupt: TFFUserInterrupt;
       out AErr: string): Boolean;
@@ -264,6 +269,7 @@ begin
   FFinished := TList<TFFCommandResult>.Create;
   SetLength(FPending, 0);
   FSeq := 0;
+  FSeqLock := TCriticalSection.Create;
   FGuard := nil;
   FGuardBound := False;
   FInk := TFFInkBoard.Create;
@@ -271,6 +277,7 @@ end;
 
 destructor TFFClient.Destroy;
 begin
+  FSeqLock.Free;
   FFinished.Free;
   FGuard.Free;
   FConfirm.Free;
@@ -442,14 +449,26 @@ function TFFClient.SendAudio(const APcm: TBytes; out AErr: string): Boolean;
 var
   Header: TFFMediaHeader;
   Bytes: TBytes;
+  Seq: Cardinal;
 begin
   AErr := '';
-  Inc(FSeq);
+  Seq := NextSeq;
   Header.Kind := MediaKindToByte(mtAudioIn);
   Header.Ts := NowSec;
-  Header.Seq := FSeq;
+  Header.Seq := Seq;
   Bytes := FFFrame(Header.Kind, Header, APcm);
   Result := FTransport.SendBinary(Bytes, AErr);
+end;
+
+function TFFClient.NextSeq: Cardinal;
+begin
+  FSeqLock.Enter;
+  try
+    Inc(FSeq);
+    Result := FSeq;
+  finally
+    FSeqLock.Leave;
+  end;
 end;
 
 { input.audio.end: empty data tells the brain the utterance is over, so it runs
@@ -485,6 +504,7 @@ var
   Data: TJSONObject;
   Header: TFFMediaHeader;
   Bytes: TBytes;
+  Seq: Cardinal;
   Roots: TArray<TFFAxNode>;
 begin
   AErr := '';
@@ -534,13 +554,13 @@ begin
     Exit;
   end;
 
-  Inc(FSeq);
+  Seq := NextSeq;
   Size[0] := Frame.Width;
   Size[1] := Frame.Height;
 
   Header.Kind := MediaKindToByte(mtScreenFrame);
   Header.Ts := NowSec;
-  Header.Seq := FSeq;
+  Header.Seq := Seq;
   Bytes := FFFrame(Header.Kind, Header, Frame.Jpeg);
   if not FTransport.SendBinary(Bytes, GrabErr) then
   begin
@@ -549,7 +569,7 @@ begin
   end;
 
   Meta := Default(TFFFrameMeta);
-  Meta.Seq := FSeq;
+  Meta.Seq := Seq;
   Meta.Width := Integer(Frame.Width);
   Meta.HasWidth := True;
   Meta.Height := Integer(Frame.Height);
@@ -583,7 +603,7 @@ begin
     { Runner.PublishFrame reads the tree itself and dedups the table; the
       roots are left empty and its outputs frame the ax.elements message. }
     SetLength(Roots, 0);
-    if not FRunner.PublishFrame(FSeq, Plan.Region, Size, Roots, TableName,
+    if not FRunner.PublishFrame(Seq, Plan.Region, Size, Roots, TableName,
       Elements, Unchanged, Truncated, Inv) then
     begin
       AErr := Inv;
@@ -591,7 +611,7 @@ begin
     end;
     Msg := Default(TFFAxElementsMsg);
     Msg.Table := TableName;
-    Msg.FrameSeq := FSeq;
+    Msg.FrameSeq := Seq;
     Msg.Frame[0] := Size[0];
     Msg.Frame[1] := Size[1];
     if Unchanged then

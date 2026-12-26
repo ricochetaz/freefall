@@ -13,11 +13,14 @@ uses
 
 type
   { The client's audio uplink hooks: one resampled audio frame (kind 2), and
-    one utterance close (input.audio.end). Both match TFFClient.SendAudio /
-    TFFClient.SendAudioEnd so the orchestrator never sees the client. }
-  TFFVoiceSendAudio = reference to function(const APcm: TBytes;
-    out AErr: string): Boolean;
-  TFFVoiceSendEnd = reference to function(out AErr: string): Boolean;
+    one utterance close (input.audio.end). They mirror TFFClient.SendAudio /
+    TFFClient.SendAudioEnd parameter-wise so the orchestrator never sees the
+    client; Delphi 11 anonymous methods cannot return a value, and the
+    orchestrator never reads one, so both hooks are procedures - the send
+    sites drop the client's Boolean verdict and keep its error text. }
+  TFFVoiceSendAudio = reference to procedure(const APcm: TBytes;
+    out AErr: string);
+  TFFVoiceSendEnd = reference to procedure(out AErr: string);
 
   { Captures while the caller holds the talk key. Start begins streaming;
     Stop ends the device and closes the utterance exactly once. Safely

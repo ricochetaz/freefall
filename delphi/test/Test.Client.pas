@@ -1883,13 +1883,13 @@ begin
   MakeClient(C, B, Fab, fmDryRun, cpDeny);
   Mic := TFakeAudioIn.Create;
   Cap := TFFVoiceCapture.Create(Mic,
-    function(const APcm: TBytes; out AErr: string): Boolean
+    procedure(const APcm: TBytes; out AErr: string)
     begin
-      Result := C.SendAudio(APcm, AErr);
+      C.SendAudio(APcm, AErr);
     end,
-    function(out AErr: string): Boolean
+    procedure(out AErr: string)
     begin
-      Result := C.SendAudioEnd(AErr);
+      C.SendAudioEnd(AErr);
     end);
   try
     Data := TJSONObject.Create;

@@ -37,12 +37,13 @@ uses
   System.Classes, System.SysUtils, System.SyncObjs, System.UITypes,
   Vcl.Buttons, Vcl.Controls, Vcl.Dialogs, Vcl.ExtCtrls, Vcl.Forms,
   Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Windows, Freefall.Backend,
-  Freefall.Ink, Freefall.Client, Freefall.Protocol.Envelope, Freefall.Protocol.Types,
+  Freefall.Audio.Capture, Freefall.Ink, Freefall.Client,
+  Freefall.Protocol.Envelope, Freefall.Protocol.Types,
   Freefall.Safety, Freefall.Transport, Freefall.Transport.Socket,
   Freefall.UI.Bridge, Freefall.UI.BrainProcess, Freefall.UI.Confirm,
   Freefall.UI.Overlay,
   Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.TaskBook,
-  Freefall.Backend.Win.Ax,
+  Freefall.Backend.Win.Audio, Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
   Freefall.Backend.Win.Probe;
 
@@ -88,6 +89,9 @@ type
 
     FTimer: TTimer;
 
+    { Stage-8 voice uplink: the push-to-talk orchestrator over the real WASAPI
+      mic; nil outside a connected session. Ctrl+Space toggles it. }
+    FCapture: TFFVoiceCapture;
     { Stage-7b ink overlay: layered window painting the board's live marks. }
     FOverlay: TFFOverlay;
     { Last live-mark count painted; -1 = nothing painted yet, so the next tick
@@ -179,6 +183,10 @@ type
       fires while marks are actually on screen, so the double-escape stop still
       works when nothing is drawn. }
     procedure InkClearPressed;
+    { Voice uplink: build/tear down the orchestrator; toggle push-to-talk. }
+    procedure MakeVoiceCapture;
+    procedure FreeVoiceCapture;
+    procedure ToggleVoice;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
@@ -221,6 +229,7 @@ begin
   FFailNote := '';
   FConfirmHovering := False;
   FQuitRequested := False;
+  FCapture := nil;
   FOverlay := nil;
   FLivePainted := -1;
 
@@ -943,6 +952,9 @@ begin
   { The sink only runs on the main thread (the pump timer), so every Bridge
     mutation stays here. }
   FClient.FrameSink := HandleFrame;
+  { Voice uplink for this session: the real WASAPI mic behind the
+    orchestrator. It stays idle until Ctrl+Space (push-to-talk). }
+  MakeVoiceCapture;
   { Bring up the ink overlay for this session; the empty FLiveLast against a
     live board forces the first refresh. }
   if FOverlay = nil then
@@ -1026,6 +1038,10 @@ procedure TFFPopoverForm.ReleaseSession;
 begin
   if FTimer <> nil then
     FTimer.Enabled := False;
+  { Voice first: stopping closes the utterance and joins the WASAPI worker,
+    so no chunk can reach the client being freed below; the captured session
+    reference stays valid until the capture object is gone. }
+  FreeVoiceCapture;
   if FClient <> nil then
   begin
     { Freeing the client releases the socket transport: shutdown closes the
@@ -1066,6 +1082,14 @@ begin
       session stop still works when nothing is on screen. }
     Key := 0;
     InkClearPressed;
+  end
+  else if (Key = VK_SPACE) and (ssCtrl in Shift) then
+  begin
+      { Voice: Ctrl+Space starts/stops the mic capture toggle (press-and-hold
+        push-to-talk arrives with the global-hotkey slice). KeyPreview routes
+        it here even when the ask field has focus, so eat the key. }
+    Key := 0;
+    ToggleVoice;
   end;
 end;
 
@@ -1151,6 +1175,72 @@ begin
     if not FClient.SendDrawCleared(Err) then
       ShowBroken(Err);
   end;
+end;
+
+{ Voice uplink: build or tear down the orchestrator over the real WASAPI mic. }
+
+procedure TFFPopoverForm.MakeVoiceCapture;
+var
+  Err: string;
+  Client: TFFClient;
+  SendA: TFFVoiceSendAudio;
+  SendE: TFFVoiceSendEnd;
+begin
+  FreeVoiceCapture;
+  if FClient = nil then
+    Exit;
+  { Bind the session by value: chunk callbacks arrive on the WASAPI worker
+    thread, and Stop joins that worker before returning, so the captured
+    client reference outlives every send the closure can make. The hooks are
+    procedure-typed (Delphi 11 anonymous methods cannot return a value); the
+    wire verdict is dropped and the error text flows through the out param,
+    which Stop hands back to the caller. }
+  Client := FClient;
+  SendA := procedure(const APcm: TBytes; out AErr: string)
+    begin
+      Client.SendAudio(APcm, AErr);
+    end;
+  SendE := procedure(out AErr: string)
+    begin
+      Client.SendAudioEnd(AErr);
+    end;
+  FCapture := TFFVoiceCapture.Create(FFMakeWASAPIAudioIn(Err), SendA, SendE);
+end;
+
+procedure TFFPopoverForm.FreeVoiceCapture;
+var
+  Err: string;
+begin
+  if FCapture = nil then
+    Exit;
+  { Stop closes the utterance (one input.audio.end) and joins the capture
+    worker, so the session behind the callbacks stays valid while it drains. }
+  if FCapture.Running then
+    FCapture.Stop(Err);
+  FCapture.Free;
+  FCapture := nil;
+end;
+
+procedure TFFPopoverForm.ToggleVoice;
+var
+  Err: string;
+begin
+  if (FCapture = nil) and (FClient <> nil) then
+    MakeVoiceCapture;
+  if (FCapture = nil) or (FClient = nil) then
+    Exit;
+  if FCapture.Running then
+  begin
+    FCapture.Stop(Err);
+    { A failed close only costs the one transcript the brain never got; the
+      session itself stays alive, so warn without breaking anything. }
+    if Err <> '' then
+      MessageDlg('Voice close failed: ' + Err, mtWarning, [mbOk], 0);
+  end
+  else if not FCapture.Start(Err) then
+    { Device could not start (no mic, busy device, DRM state): the live
+      session must survive; the reason goes to the user as a plain warning. }
+    MessageDlg('Voice capture failed: ' + Err, mtWarning, [mbOk], 0);
 end;
 
 procedure TFFPopoverForm.FormCloseQuery(Sender: TObject;
