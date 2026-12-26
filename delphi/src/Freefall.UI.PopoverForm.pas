@@ -135,6 +135,12 @@ type
       the mouse rests on the strip. }
     btnYes, btnNo: TButton;
     FConfirmHovering: Boolean;
+    { A pending confirmation pins the popover above other windows (including
+      a full-screen Start/search opened by the brain) until it is answered.
+      FConfirmAutoShown remembers a popover opened only for that pill so it
+      returns to the tray once the answer is in. }
+    FConfirmPinned: Boolean;
+    FConfirmAutoShown: Boolean;
 
     { Ask field }
     edtAsk: TEdit;
@@ -195,6 +201,7 @@ type
     procedure AdmitClient(Client: TFFClient);
     procedure ShowConnectFailed(const AErr: string);
     procedure ShowBroken(const AErr: string);
+    procedure SyncConfirmPill;
     procedure HandleFrame(const AEnv: TFFEnvelope);
     procedure JoinConnectWorker;
     procedure ReleaseSession;
@@ -235,6 +242,10 @@ const
     events to the UI thread (wParam = vk code, lParam = 1 down, 0 up).
     WM_APP keeps it out of the window-message range. }
   FFMsgTalkKey = WM_APP + 1;
+
+  { WS_EX_NOACTIVATE (Win32): clicks do not activate the window, so answering
+    a confirm pill leaves focus on the app the brain is working in. }
+  FFWSExNoActivate = DWORD($08000000);
 
 var
   { The window the keyboard hook posts key events to; 0 while no hook lives. }
@@ -307,6 +318,8 @@ begin
   FConnectErr := '';
   FFailNote := '';
   FConfirmHovering := False;
+  FConfirmPinned := False;
+  FConfirmAutoShown := False;
   FQuitRequested := False;
   FCapture := nil;
   FPlayback := nil;
@@ -1050,6 +1063,9 @@ begin
       Capture errors surface through the task result, never here. }
       FClient.CaptureTick(Err);
   end;
+  { A confirm request may have just arrived, or its answer may have landed:
+    keep the Yes/No pill visible above other windows only while pending. }
+  SyncConfirmPill;
   { Overlay redraws the board's live marks only when the live set changed, so
     mostly idle ticks cost nothing. }
   RefreshOverlay;
@@ -1154,6 +1170,48 @@ begin
     FFailNote := 'the session ended';
   FBridge.SetConnection(csUnreachable);
   RefreshAll;
+end;
+
+procedure TFFPopoverForm.SyncConfirmPill;
+var
+  Ex: DWORD;
+  Pending: Boolean;
+begin
+  Pending := (FClient <> nil) and FClient.ConfirmPending;
+  if Pending then
+  begin
+    if not FConfirmPinned then
+    begin
+      FConfirmPinned := True;
+      FConfirmAutoShown := not Visible;
+      { Answering the pill must not pull focus away from the window the next
+        line is meant for (for example Return typed into Start/search):
+        NOACTIVATE lets Yes/No take clicks without activating the popover. }
+      Ex := DWORD(GetWindowLong(Handle, GWL_EXSTYLE));
+      SetWindowLong(Handle, GWL_EXSTYLE, Longint(Ex or FFWSExNoActivate));
+    end;
+    if not Visible then
+    begin
+      ShowAtWorkAreaCorner;
+      Visible := True;
+    end;
+    { Re-assert every tick: the brain may have opened a full-screen topmost
+      window (Windows Start/search) over the pill while waiting for an answer. }
+    SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0,
+      SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE);
+  end
+  else if FConfirmPinned then
+  begin
+    FConfirmPinned := False;
+    SetWindowPos(Handle, HWND_NOTOPMOST, 0, 0, 0, 0,
+      SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE);
+    Ex := DWORD(GetWindowLong(Handle, GWL_EXSTYLE));
+    SetWindowLong(Handle, GWL_EXSTYLE,
+      Longint(Ex and not FFWSExNoActivate));
+    if FConfirmAutoShown then
+      Visible := False;
+    FConfirmAutoShown := False;
+  end;
 end;
 
 procedure TFFPopoverForm.HandleFrame(const AEnv: TFFEnvelope);

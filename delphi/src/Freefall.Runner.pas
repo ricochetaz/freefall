@@ -2,12 +2,13 @@
 
 { The backend-driven session: the command pump clients/core/src/session.rs
   runs between brain messages. It owns the frame-mapping queue and the
-  numbered element-table queue with the Rust caps (16 frames, 8 tables),
-  applies the safety gates and the element-path decisions from
-  Freefall.Session, and wires pointer lines into IFFInput.Post and element
-  lines into IFFAccessibility.Act. Everything runs against the backend
-  interfaces, so the fakes in Freefall.Backend.Fakes make it headless.
-  Mirrors session::run / session::run_element / session::send_table. }
+  numbered element-table queue, applies the safety gates and the element-path
+  decisions from Freefall.Session, and wires pointer lines into IFFInput.Post
+  and element lines into IFFAccessibility.Act. Everything runs against the
+  backend interfaces, so the fakes in Freefall.Backend.Fakes make it headless.
+  Mirrors session::run / session::run_element / session::send_table, with
+  larger retention windows than the Rust client's 16 frames / 8 tables (see
+  the constants below). }
 
 interface
 
@@ -18,8 +19,14 @@ uses
   Freefall.Session, Freefall.Privacy, Freefall.Backend, Freefall.Safety;
 
 const
-  FFKeepFrames = 16;
-  FFKeepTables = 8;
+  { The desktop client keeps more mappings and tables than the Rust
+    reference (16/8): a confirmation can hold a turn for up to 60 s (longer
+    while the mouse rests on the pill pauses its countdown) while capture
+    keeps sending one frame per second. 128 frames cover over two minutes of
+    that wait and 64 tables keep the turn's element table readable; each
+    frame mapping is only a handful of integers. }
+  FFKeepFrames = 128;
+  FFKeepTables = 64;
 
 type
   { One frame mapping kept for later commands. }

@@ -45,6 +45,7 @@ type
     [Test] procedure HeldInputMakesTheAgentBusyAndIsReleasedOnInterrupt;
     [Test] procedure AgentTaggedInputNeverInterruptsTheQueue;
     [Test] procedure PollUserReturnsTheStrongestDecision;
+    [Test] procedure OldFrameAndTableSurviveLaterCaptures;
   end;
 
 implementation
@@ -681,6 +682,69 @@ begin
     Assert.IsTrue(Length(Interrupts) = 2);
     Assert.IsTrue(Interrupts[0].Scope = nsUserInput);
     Assert.IsTrue(Interrupts[1].Scope = nsEscape);
+  finally
+    Runner.Free;
+  end;
+end;
+
+{ A confirmation can hold a turn for tens of seconds while capture keeps
+  sending a frame per second; the frame mapping and the element table the turn
+  still references must survive more captures than the old 16-frame/8-table
+  caps. }
+procedure TRunnerTests.OldFrameAndTableSurviveLaterCaptures;
+var
+  Rig: TFFFakeBackends;
+  Runner: TFFRunner;
+  TableName, NextTable: string;
+  Cmd: TFFWireCommand;
+  Res: TFFCommandResult;
+  Region: TFFRect4;
+  Size: TFFUInt2;
+  Elements: TArray<TFFAxElement>;
+  Unchanged, Truncated: Boolean;
+  Err: string;
+  I: Integer;
+begin
+  Runner := MakeRunner(fmDryRun, False, Rig, TableName);
+  try
+    Assert.AreEqual('t1', TableName);
+    Region[0] := 0;
+    Region[1] := 0;
+    Region[2] := 1280;
+    Region[3] := 800;
+    Size[0] := 1280;
+    Size[1] := 800;
+    { More captures than the old 16-frame cap, fewer than the 64-table cap. }
+    for I := 2 to 40 do
+    begin
+      Rig.Ax.TreeNodes[0].Title := 'Save ' + IntToStr(I);
+      Assert.IsTrue(Runner.PublishFrame(I, Region, Size, Rig.Ax.TreeNodes,
+        NextTable, Elements, Unchanged, Truncated, Err), Err);
+      Assert.IsFalse(Unchanged, 'a fresh table for the edited title');
+    end;
+    Rig.Ax.TreeNodes[0].Title := 'Save';
+
+    { The turn's own frame still has a mapping. }
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c-old-frame';
+    Cmd.Line := 'click 100 100';
+    Cmd.HasFrameSeq := True;
+    Cmd.FrameSeq := 1;
+    Runner.RunCommand(Cmd, 1, Res);
+    Assert.IsTrue(Res.Ok, Res.Error);
+    Assert.IsFalse(Res.HasError);
+    Assert.AreEqual('dry-run', Res.Via);
+
+    { And the element table published with that frame is still there. }
+    Cmd := Default(TFFWireCommand);
+    Cmd.CmdId := 'c-old-table';
+    Cmd.Line := 'press #1';
+    Cmd.HasElement := True;
+    Cmd.ElementTable := TableName;
+    Cmd.ElementN := 1;
+    Runner.RunCommand(Cmd, 1, Res);
+    Assert.IsTrue(Res.Ok, Res.Error);
+    Assert.AreEqual('dry-run', Res.Via);
   finally
     Runner.Free;
   end;

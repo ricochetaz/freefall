@@ -74,6 +74,8 @@ type
     [Test]
     procedure CaptureOnceFullScreenSendsBinaryAndMeta;
     [Test]
+    procedure CaptureOnceFullScreenRecordsFrameMappingForCommands;
+    [Test]
     procedure CaptureOnceRefusesWhenTheTargetWindowIsGone;
     [Test]
     procedure CaptureOnceGuardStopsOnAForeignFrame;
@@ -1266,6 +1268,78 @@ begin
     finally
       Env.Free;
     end;
+  finally
+    C.Free;
+  end;
+end;
+
+{ Unbound client: a captured full-screen frame is recorded as a mapping, so a
+  pointer line resolved against that frame reaches the input backend rather
+  than failing with no_frame_mapping. }
+procedure TClientTests.CaptureOnceFullScreenRecordsFrameMappingForCommands;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Cmds: TJSONArray;
+  Cmd, Obs, Observed: TJSONObject;
+  Json, Err, S, EvType, Via: string;
+  Env: TFFEnvelope;
+  Msg: TFFIncoming;
+  R: TFFRecvResult;
+  RArr: TJSONArray;
+  Ok: Boolean;
+  At: Double;
+begin
+  MakeClient(C, B, Fab, fmDrive, cpDeny, '', False, 1, True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-42');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-42'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    Assert.IsTrue(C.CaptureOnce(Err), Err);
+    R := B.Recv(0, Msg, Err);
+    Assert.IsTrue((R = rrIncoming) and (Msg.Kind = ikBinary), 'binary frame');
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+
+    { A click on the captured frame: full-screen has no element table. }
+    Data := TJSONObject.Create;
+    Cmds := TJSONArray.Create;
+    Cmd := TJSONObject.Create;
+    FFWriteString(Cmd, 'cmd_id', 'c1');
+    FFWriteString(Cmd, 'line', 'click 100 100 left');
+    FFWriteNumber(Cmd, 'seq', 1);
+    FFWriteNumber(Cmd, 'frame_seq', 1);
+    FFWriteString(Cmd, 'mode', 'drive');
+    Cmds.AddElement(Cmd);
+    FFWriteArray(Data, 'cmds', Cmds);
+    Cmds.Free;
+    FFWriteString(Data, 'turn', 't1');
+    Assert.IsTrue(B.SendText(BrainFrame('computer.commands', Data, 's-42'), Err));
+
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);
+    Env := TFFEnvelope.Parse(Json);
+    try
+      Assert.IsTrue(Env.EventType = 'computer.command.results', 'results event');
+      Assert.IsTrue(FFReadArray(Env.Data, 'results', RArr), 'results array');
+      Assert.IsTrue(RArr.Count = 1, 'one result');
+      Obs := RArr.Items[0] as TJSONObject;
+      Assert.IsTrue(FFReadString(Obs, 'cmd_id', S) and (S = 'c1'), 'cmd id c1');
+      Assert.IsTrue(FFReadBool(Obs, 'ok', Ok) and Ok, 'ok is true');
+      Assert.IsTrue(FFReadNumber(Obs, 'at', At), 'at present');
+      Assert.IsTrue(FFReadObject(Obs, 'observed', Observed), 'observed object');
+      Assert.IsTrue(FFReadString(Observed, 'via', Via) and (Via = 'hid-events'),
+        'via is hid-events');
+    finally
+      Env.Free;
+    end;
+    Assert.IsTrue(Fab.Input.Posted.Count > 0, 'click posted to input');
   finally
     C.Free;
   end;

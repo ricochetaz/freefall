@@ -20,7 +20,8 @@ uses
   Freefall.Protocol.Schema, Freefall.Protocol.Envelope,
   Freefall.Protocol.Media, Freefall.Privacy,
   Freefall.Transport, Freefall.Session, Freefall.Safety,
-  Freefall.Runner, Freefall.Backend, Freefall.UI.Confirm, Freefall.Ink;
+  Freefall.Plan, Freefall.Runner, Freefall.Backend, Freefall.UI.Confirm,
+  Freefall.Ink;
 
 const
   { Wire event names the loop emits or answers. The brain-side vocabulary is
@@ -518,6 +519,7 @@ var
   CapturedAt: Double;
   Bounds: TFFRect4;
   Plan: TFFCapturePlan;
+  Mapping: TFFMapping;
   Refusal: string;
   Frame: TFFFrame;
   GrabErr: string;
@@ -623,6 +625,17 @@ begin
   FFWriteFrameMeta(Data, Meta);
   if not SendFrame(FFEventFrameMeta, Data, Inv) then
     Exit;
+
+  { Every captured frame is a mapping later lines resolve their seq against;
+    only a bound target also gets an element table from PublishFrame. }
+  Mapping.RegionX := Plan.Region[0];
+  Mapping.RegionY := Plan.Region[1];
+  Mapping.RegionW := Plan.Region[2];
+  Mapping.RegionH := Plan.Region[3];
+  Mapping.FrameW := Integer(Size[0]);
+  Mapping.FrameH := Integer(Size[1]);
+  if not Bound then
+    FRunner.AddFrame(Seq, Mapping);
 
   if Bound then
   begin
