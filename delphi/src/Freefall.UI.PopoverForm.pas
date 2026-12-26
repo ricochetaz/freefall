@@ -42,7 +42,8 @@ uses
   Freefall.Safety, Freefall.Transport, Freefall.Transport.Socket,
   Freefall.UI.Bridge, Freefall.UI.BrainProcess, Freefall.UI.Confirm,
   Freefall.UI.Overlay,
-  Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.TaskBook,
+  Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.SettingsForm,
+  Freefall.UI.TaskBook,
   Freefall.Backend.Win.Audio, Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
   Freefall.Backend.Win.Probe;
@@ -149,6 +150,7 @@ type
     procedure ConnectClicked(Sender: TObject);
     procedure FormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure QuitClicked(Sender: TObject);
+    procedure SettingsClicked(Sender: TObject);
     procedure ConfirmYesClicked(Sender: TObject);
     procedure ConfirmNoClicked(Sender: TObject);
     function ConfirmMouseInside: Boolean;
@@ -461,8 +463,7 @@ begin
   btnSettings.Width := 70;
   btnSettings.Height := 24;
   btnSettings.Caption := 'Settings';
-  btnSettings.ShowHint := True;
-  btnSettings.Hint := 'The settings window comes with a later slice.';
+  btnSettings.OnClick := SettingsClicked;
 
   btnQuit := TButton.Create(Self);
   btnQuit.Parent := Self;
@@ -717,6 +718,19 @@ begin
   FFSaveSettingsFile(FSettingsPath, FSettings, Err);
   if Err <> '' then
     MessageDlg('Settings were not saved: ' + Err, mtWarning, [mbOk], 0);
+end;
+
+procedure TFFPopoverForm.SettingsClicked(Sender: TObject);
+var
+  NewSettings: TFFAppSettings;
+begin
+  { The dialog edits the persisted record and hands it back; saving to
+    settings.ini and re-reading the UI stay here (the dialog owns no disk). }
+  if not FFShowSettings(FSettings, NewSettings) then
+    Exit;
+  FSettings := NewSettings;
+  SaveSettings;
+  RefreshAll;
 end;
 
 procedure TFFPopoverForm.AskClicked(Sender: TObject);
