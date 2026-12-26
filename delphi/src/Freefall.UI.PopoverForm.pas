@@ -36,7 +36,8 @@ interface
 uses
   System.Classes, System.SysUtils, System.SyncObjs, System.UITypes,
   Vcl.Buttons, Vcl.Controls, Vcl.Dialogs, Vcl.ExtCtrls, Vcl.Forms,
-  Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Windows, Freefall.Backend,
+  Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Messages, Winapi.Windows,
+  Freefall.Backend,
   Freefall.Audio.Capture, Freefall.Audio.Playback, Freefall.Ink,
   Freefall.Client,
   Freefall.Protocol.Envelope, Freefall.Protocol.Types,
@@ -45,11 +46,11 @@ uses
   Freefall.UI.Overlay,
   Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.SettingsForm,
   Freefall.UI.BrainForm,
-  Freefall.UI.TaskBook,
+  Freefall.UI.TaskBook, Freefall.UI.TalkGate,
   Freefall.Backend.Win.Audio, Freefall.Backend.Win.Audio.Out,
   Freefall.Backend.Win.Ax,
-  Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
-  Freefall.Backend.Win.Probe;
+  Freefall.Backend.Win.Capture, Freefall.Backend.Win.Hooks,
+  Freefall.Backend.Win.Input, Freefall.Backend.Win.Probe;
 
 {$R *.dfm}
 
@@ -96,12 +97,21 @@ type
     FTimer: TTimer;
 
     { Stage-8 voice uplink: the push-to-talk orchestrator over the real WASAPI
-      mic; nil outside a connected session. Ctrl+Space toggles it. }
+      mic; nil outside a connected session. The talk hotkey (held Ctrl+Space)
+      opens it; letting go of the combo closes it again. }
     FCapture: TFFVoiceCapture;
     { Stage-8c voice downlink: the playback orchestrator over the real WASAPI
       render endpoint; nil outside a connected session. VoiceSink chunks land
       here; Stop runs with the session teardown. }
     FPlayback: TFFVoicePlayback;
+    { Global push-to-talk wiring: the Ctrl+Space press is owned by a system
+      hotkey (WM_HOTKEY starts the mic); a low-level keyboard hook watches the
+      releases, so letting go of the combo ends the utterance. Both live only
+      while the form's window exists. }
+    FTalkHotkeyIn: Boolean;    { Ctrl+Space registered for this window }
+    FTalkWiringTried: Boolean; { registration attempted once; failures stick }
+    FTalkHook: HHOOK;          { WH_KEYBOARD_LL handle, 0 while not installed }
+    FTalkGate: TFFTalkGate;    { combo state fed by the hook's key events }
     { Stage-7b ink overlay: layered window painting the board's live marks. }
     FOverlay: TFFOverlay;
     { Last live-mark count painted; -1 = nothing painted yet, so the next tick
@@ -195,19 +205,73 @@ type
       fires while marks are actually on screen, so the double-escape stop still
       works when nothing is drawn. }
     procedure InkClearPressed;
-    { Voice uplink: build/tear down the orchestrator; toggle push-to-talk. }
+    { Voice uplink: build/tear down the orchestrator. }
     procedure MakeVoiceCapture;
     procedure FreeVoiceCapture;
     { Voice downlink: build/tear down the playback orchestrator. }
     procedure MakeVoicePlayback;
     procedure FreeVoicePlayback;
-    procedure ToggleVoice;
+    { Push-to-talk wiring: the system hotkey and the release hook; start and
+      stop run on the UI thread only. }
+    procedure TalkWireUp;
+    procedure TalkTearDown;
+    procedure TalkStart;
+    procedure TalkStop;
+    procedure TalkFeedKey(AKey: Cardinal; ADown: Boolean);
+  protected
+    procedure WndProc(var Message: TMessage); override;
   public
     constructor Create(AOwner: TComponent); override;
     destructor Destroy; override;
   end;
 
 implementation
+
+const
+  { The talk hotkey id handed to RegisterHotKey; WM_HOTKEY carries it back. }
+  FFHotkeyTalkId = $4646;
+
+  { Private message the keyboard hook raises to hand raw Ctrl/Space key
+    events to the UI thread (wParam = vk code, lParam = 1 down, 0 up).
+    WM_APP keeps it out of the window-message range. }
+  FFMsgTalkKey = WM_APP + 1;
+
+var
+  { The window the keyboard hook posts key events to; 0 while no hook lives. }
+  FFTalkHookWnd: HWND = 0;
+
+{ The WH_KEYBOARD_LL callback: watch Ctrl and Space only, forward their state
+  to the form's UI thread, pass everything else on untouched. It runs on the
+  thread that installed it and must stay fast - Stop joins the WASAPI worker,
+  so closing the utterance happens in WndProc, never here. Same shape as
+  FFKeyboardHook in Freefall.Backend.Win.Hooks (same struct, same chain). }
+function FFTalkKeyHook(NCode: Integer; WParam: WPARAM;
+  LParam: LPARAM): LRESULT; stdcall;
+var
+  K: PFFKBDLLHOOKSTRUCT;
+  Down: Boolean;
+begin
+  Result := CallNextHookEx(0, NCode, WParam, LParam);
+  if NCode <> HC_ACTION then
+    Exit;
+  case WParam of
+    WM_KEYDOWN, WM_SYSKEYDOWN:
+      Down := True;
+    WM_KEYUP, WM_SYSKEYUP:
+      Down := False;
+  else
+    Exit;
+  end;
+  if LParam = 0 then
+    Exit;
+  K := PFFKBDLLHOOKSTRUCT(LParam);
+  case K.vkCode of
+    VK_SPACE, VK_CONTROL, VK_LCONTROL, VK_RCONTROL:
+      { No type casts here: the parameter names WParam/LParam shadow the
+        WPARAM/LPARAM type names, and the implicit widening fits anyway. }
+      PostMessage(FFTalkHookWnd, FFMsgTalkKey, K.vkCode, Ord(Down));
+  end;
+end;
 
 constructor TFFPopoverForm.Create(AOwner: TComponent);
 var
@@ -246,6 +310,10 @@ begin
   FQuitRequested := False;
   FCapture := nil;
   FPlayback := nil;
+  FTalkHotkeyIn := False;
+  FTalkWiringTried := False;
+  FTalkHook := 0;
+  FTalkGate.Reset;
   FOverlay := nil;
   FLivePainted := -1;
 
@@ -265,6 +333,9 @@ end;
 
 destructor TFFPopoverForm.Destroy;
 begin
+  { Retire the global input wiring first: no hotkey or hook message may reach
+    the form while the session is taken apart. }
+  TalkTearDown;
   JoinConnectWorker;
   ReleaseSession;
   if FOverlay <> nil then
@@ -272,6 +343,30 @@ begin
   FConnectLock.Free;
   FBridge.Free;
   inherited;
+end;
+
+procedure TFFPopoverForm.WndProc(var Message: TMessage);
+begin
+  { The talk wiring attaches itself to the first message the window sees -
+    by then the handle exists and RegisterHotKey can bind to it. }
+  if not FTalkWiringTried then
+    TalkWireUp;
+  case Message.Msg of
+    WM_HOTKEY:
+      if Message.WParam = FFHotkeyTalkId then
+      begin
+        Message.Result := 0;
+        TalkStart;
+        Exit;
+      end;
+    FFMsgTalkKey:
+      begin
+        Message.Result := 0;
+        TalkFeedKey(Cardinal(Message.WParam), Message.LParam <> 0);
+        Exit;
+      end;
+  end;
+  inherited WndProc(Message);
 end;
 
 procedure TFFPopoverForm.BuildLayout;
@@ -1003,7 +1098,8 @@ begin
     mutation stays here. }
   FClient.FrameSink := HandleFrame;
   { Voice uplink for this session: the real WASAPI mic behind the
-    orchestrator. It stays idle until Ctrl+Space (push-to-talk). }
+    orchestrator. It stays idle until the talk hotkey (held Ctrl+Space)
+    opens it. }
   MakeVoiceCapture;
   { Voice downlink for this session: voice_out frames land on the speaker
     orchestrator. A dead speaker is only a warning - the session lives on
@@ -1147,15 +1243,10 @@ begin
       session stop still works when nothing is on screen. }
     Key := 0;
     InkClearPressed;
-  end
-  else if (Key = VK_SPACE) and (ssCtrl in Shift) then
-  begin
-      { Voice: Ctrl+Space starts/stops the mic capture toggle (press-and-hold
-        push-to-talk arrives with the global-hotkey slice). KeyPreview routes
-        it here even when the ask field has focus, so eat the key. }
-    Key := 0;
-    ToggleVoice;
   end;
+  { Ctrl+Space no longer lands here: the system hotkey consumes the combo
+    before any window sees it, and the press-and-hold talk runs through
+    WM_HOTKEY plus the release hook (TalkWireUp). }
 end;
 
 procedure TFFPopoverForm.QuitClicked(Sender: TObject);
@@ -1317,26 +1408,102 @@ begin
   end;
 end;
 
-procedure TFFPopoverForm.ToggleVoice;
+{ Push-to-talk wiring: the system hotkey opens the mic on held Ctrl+Space,
+  the low-level hook feeds key releases into the gate, and the first break of
+  the combo closes the utterance. The wiring binds to the window handle, so it
+  goes up once, on the first message the window receives. }
+
+procedure TFFPopoverForm.TalkWireUp;
+var
+  Mod0: HINST;
+begin
+  if FTalkWiringTried then
+    Exit;
+  FTalkWiringTried := True;
+  { Hotkey first: without it nothing can ever start, so a release hook would
+    guard nothing. A failed registration (another app owns Ctrl+Space) leaves
+    talk off for this run - the rest of the popover keeps working. }
+  if not RegisterHotKey(Handle, FFHotkeyTalkId, MOD_CONTROL or MOD_NOREPEAT,
+      VK_SPACE) then
+    Exit;
+  FTalkHotkeyIn := True;
+  Mod0 := GetModuleHandleW(nil);
+  FFTalkHookWnd := Handle;
+  FTalkHook := SetWindowsHookExW(WH_KEYBOARD_LL, FFTalkKeyHook, Mod0, 0);
+  if FTalkHook = 0 then
+  begin
+    { The hook was refused: drop the hotkey again so no start can ever arrive
+      without its stop. }
+    UnregisterHotKey(Handle, FFHotkeyTalkId);
+    FTalkHotkeyIn := False;
+    FFTalkHookWnd := 0;
+    Exit;
+  end;
+  { Seed the gate from the live key state: a combo key already held when the
+    wiring went up would otherwise be missed forever, and its release would
+    never be seen. GetAsyncKeyState reads the physical state right now; any
+    later release still arrives through the hook and fixes the state. }
+  if GetAsyncKeyState(VK_LCONTROL) < 0 then
+    FTalkGate.Feed(FFTG_KEY_CTRL_L, True);
+  if GetAsyncKeyState(VK_RCONTROL) < 0 then
+    FTalkGate.Feed(FFTG_KEY_CTRL_R, True);
+  if GetAsyncKeyState(VK_SPACE) < 0 then
+    FTalkGate.Feed(FFTG_KEY_SPACE, True);
+end;
+
+procedure TFFPopoverForm.TalkTearDown;
+begin
+  if FTalkHook <> 0 then
+  begin
+    UnhookWindowsHookEx(FTalkHook);
+    FTalkHook := 0;
+    FFTalkHookWnd := 0;
+  end;
+  if FTalkHotkeyIn then
+  begin
+    UnregisterHotKey(Handle, FFHotkeyTalkId);
+    FTalkHotkeyIn := False;
+  end;
+end;
+
+procedure TFFPopoverForm.TalkStart;
 var
   Err: string;
 begin
-  if (FCapture = nil) and (FClient <> nil) then
+  { WM_HOTKEY: the combo went down. Without a live session there is nothing
+    to feed, so the press is ignored; a device that cannot start warns and
+    the session lives on. }
+  if FClient = nil then
+    Exit;
+  if FCapture = nil then
     MakeVoiceCapture;
   if (FCapture = nil) or (FClient = nil) then
     Exit;
   if FCapture.Running then
-  begin
-    FCapture.Stop(Err);
-    { A failed close only costs the one transcript the brain never got; the
-      session itself stays alive, so warn without breaking anything. }
-    if Err <> '' then
-      MessageDlg('Voice close failed: ' + Err, mtWarning, [mbOk], 0);
-  end
-  else if not FCapture.Start(Err) then
-    { Device could not start (no mic, busy device, DRM state): the live
-      session must survive; the reason goes to the user as a plain warning. }
+    Exit;
+  if not FCapture.Start(Err) then
     MessageDlg('Voice capture failed: ' + Err, mtWarning, [mbOk], 0);
+end;
+
+procedure TFFPopoverForm.TalkStop;
+var
+  Err: string;
+begin
+  { The combo broke - a finger left Space or Ctrl. Close an open capture; the
+    failed close costs only that one transcript, the session stays alive. }
+  if (FCapture = nil) or (not FCapture.Running) then
+    Exit;
+  FCapture.Stop(Err);
+  if Err <> '' then
+    MessageDlg('Voice close failed: ' + Err, mtWarning, [mbOk], 0);
+end;
+
+procedure TFFPopoverForm.TalkFeedKey(AKey: Cardinal; ADown: Boolean);
+begin
+  { One raw key event from the hook. A break of the held combo ends the
+    utterance; every other event is bookkeeping the gate keeps to itself. }
+  if FTalkGate.Feed(AKey, ADown) then
+    TalkStop;
 end;
 
 procedure TFFPopoverForm.FormCloseQuery(Sender: TObject;

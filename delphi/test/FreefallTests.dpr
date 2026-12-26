@@ -36,7 +36,8 @@ uses
   Test.TaskBook,
   Test.Buddy,
   Test.Popover,
-  Test.Bridge;
+  Test.Bridge,
+  Test.TalkGate;
 
 var
   Runner: ITestRunner;
@@ -79,6 +80,7 @@ begin
     TDUnitX.RegisterTestFixture(TBuddyTests);
     TDUnitX.RegisterTestFixture(TPopoverTests);
     TDUnitX.RegisterTestFixture(TBridgeTests);
+    TDUnitX.RegisterTestFixture(TFFTalkGateTests);
     Runner := TDUnitX.CreateRunner;
     Runner.UseRTTI := True;
     Runner.FailsOnNoAsserts := True;
