@@ -37,12 +37,20 @@ type
     procedure WaitFallsBackOnBogusValues;
     [Test]
     procedure ASecondRequestReplacesTheFirst;
+    [Test]
+    procedure PillCornerStaysTopLeftWhenClear;
+    [Test]
+    procedure PillCornerStepsAsideFromTheRightShellPanel;
+    [Test]
+    procedure PillCornerSkipsABlockedLeftSide;
+    [Test]
+    procedure PillCornerFallsBackToBottomRightWhenAllCovered;
   end;
 
 implementation
 
 uses
-  Freefall.UI.Confirm;
+  System.Types, Freefall.UI.Confirm;
 
 procedure TConfirmFlowTests.RequestStartsAPendingConfirm;
 var
@@ -251,6 +259,55 @@ begin
   finally
     Flow.Free;
   end;
+end;
+
+procedure TConfirmFlowTests.PillCornerStaysTopLeftWhenClear;
+var
+  W: TRect;
+  P: TPoint;
+begin
+  W := Rect(0, 0, 2560, 1440);
+  P := FFPillCorner(W, 360, 362, []);
+  Assert.IsTrue(P.X = FFPillMargin, 'left-edge spot kept');
+  Assert.IsTrue(P.Y = FFPillMargin, 'top-edge spot kept');
+end;
+
+procedure TConfirmFlowTests.PillCornerStepsAsideFromTheRightShellPanel;
+var
+  W, Panel: TRect;
+  P: TPoint;
+begin
+  { The Windows 11 Start/search flyout sits on the right and covers the
+    popover's usual bottom-right spot; the pill steps to the free top-left. }
+  W := Rect(0, 0, 2560, 1440);
+  Panel := Rect(1907, 0, 2560, 1440);
+  P := FFPillCorner(W, 360, 362, [Panel]);
+  Assert.IsTrue(P.X = FFPillMargin, 'moved clear to the left');
+  Assert.IsTrue(P.Y = FFPillMargin, 'moved clear to the top');
+end;
+
+procedure TConfirmFlowTests.PillCornerSkipsABlockedLeftSide;
+var
+  W, Blocked: TRect;
+  P: TPoint;
+begin
+  W := Rect(0, 0, 2560, 1440);
+  Blocked := Rect(0, 0, 800, 800);
+  P := FFPillCorner(W, 360, 362, [Blocked]);
+  Assert.IsTrue(P.X = 2560 - FFPillMargin - 360, 'took the right edge');
+  Assert.IsTrue(P.Y = FFPillMargin, 'still at the top');
+end;
+
+procedure TConfirmFlowTests.PillCornerFallsBackToBottomRightWhenAllCovered;
+var
+  W, Everywhere: TRect;
+  P: TPoint;
+begin
+  W := Rect(0, 0, 2560, 1440);
+  Everywhere := Rect(0, 0, 2560, 1440);
+  P := FFPillCorner(W, 360, 362, [Everywhere]);
+  Assert.IsTrue(P.X = 2560 - FFPillMargin - 360, 'bottom-right x');
+  Assert.IsTrue(P.Y = 1440 - FFPillMargin - 362, 'bottom-right y');
 end;
 
 end.

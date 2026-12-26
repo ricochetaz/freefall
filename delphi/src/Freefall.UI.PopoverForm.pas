@@ -141,6 +141,16 @@ type
       returns to the tray once the answer is in. }
     FConfirmPinned: Boolean;
     FConfirmAutoShown: Boolean;
+    { FConfirmMoved records that the pill was stepped out from under a shell
+      window (Start/search) that covers the popover's usual spot; the home
+      position is restored once the confirmation resolves. }
+    FConfirmMoved: Boolean;
+    FConfirmHomeLeft: Integer;
+    FConfirmHomeTop: Integer;
+    { The answer hotkeys (Ctrl+Alt+Y / Ctrl+Alt+N) are registered only while
+      a confirmation is pending, so the pill can be answered even when a
+      shell or text-input window hides it. }
+    FConfirmHotkeysIn: Boolean;
 
     { Ask field }
     edtAsk: TEdit;
@@ -202,6 +212,18 @@ type
     procedure ShowConnectFailed(const AErr: string);
     procedure ShowBroken(const AErr: string);
     procedure SyncConfirmPill;
+    { True when a live point inside the brain strip is not on the popover any
+      more: the window actually shown there belongs to another window (the
+      Start/search flyout sits in a higher band than a plain topmost app). }
+    function PillIsCovered: Boolean;
+    { Move the popover to a work-area corner the foreground window does not
+      cover, remembering its home spot. No-op once moved or when visible. }
+    procedure StepPillOutFromUnder;
+    procedure RestorePillHome;
+    { Register / drop the Ctrl+Alt+Y / Ctrl+Alt+N answer hotkeys; they exist
+      only while a confirmation is pending. }
+    procedure EnableConfirmHotkeys;
+    procedure DisableConfirmHotkeys;
     procedure HandleFrame(const AEnv: TFFEnvelope);
     procedure JoinConnectWorker;
     procedure ReleaseSession;
@@ -237,6 +259,12 @@ implementation
 const
   { The talk hotkey id handed to RegisterHotKey; WM_HOTKEY carries it back. }
   FFHotkeyTalkId = $4646;
+
+  { Confirm answer hotkeys, live only while a confirmation is pending: they
+    let the user answer Y/N even when the pill cannot be seen (a shell or the
+    text-input window covering the whole screen). WM_HOTKEY carries the id. }
+  FFHotkeyConfirmYesId = $4647;
+  FFHotkeyConfirmNoId = $4648;
 
   { Private message the keyboard hook raises to hand raw Ctrl/Space key
     events to the UI thread (wParam = vk code, lParam = 1 down, 0 up).
@@ -320,6 +348,10 @@ begin
   FConfirmHovering := False;
   FConfirmPinned := False;
   FConfirmAutoShown := False;
+  FConfirmMoved := False;
+  FConfirmHomeLeft := 0;
+  FConfirmHomeTop := 0;
+  FConfirmHotkeysIn := False;
   FQuitRequested := False;
   FCapture := nil;
   FPlayback := nil;
@@ -370,6 +402,18 @@ begin
       begin
         Message.Result := 0;
         TalkStart;
+        Exit;
+      end
+      else if Message.WParam = FFHotkeyConfirmYesId then
+      begin
+        Message.Result := 0;
+        ConfirmYesClicked(nil);
+        Exit;
+      end
+      else if Message.WParam = FFHotkeyConfirmNoId then
+      begin
+        Message.Result := 0;
+        ConfirmNoClicked(nil);
         Exit;
       end;
     FFMsgTalkKey:
@@ -1107,8 +1151,10 @@ var
 begin
   FClient := Client;
   { A fresh session starts clean: the previous session's answer lines and
-    problem text go away. }
+    problem text go away, and no stale confirmation state lingers. }
   FBridge.ResetBrainOutput;
+  DisableConfirmHotkeys;
+  RestorePillHome;
   FConfirmHovering := False;
   { The sink only runs on the main thread (the pump timer), so every Bridge
     mutation stays here. }
@@ -1189,6 +1235,17 @@ begin
         NOACTIVATE lets Yes/No take clicks without activating the popover. }
       Ex := DWORD(GetWindowLong(Handle, GWL_EXSTYLE));
       SetWindowLong(Handle, GWL_EXSTYLE, Longint(Ex or FFWSExNoActivate));
+      { A confirmation must always be answerable: grab the answer hotkeys and
+        raise a tray balloon, so the user can reply even if a shell window
+        opened over the pill. }
+      EnableConfirmHotkeys;
+      if FTrayIcon <> nil then
+      begin
+        FTrayIcon.BalloonTitle := 'Freefall needs an answer';
+        FTrayIcon.BalloonHint := 'Confirm ' + FClient.ConfirmSummary +
+          '? Yes = Ctrl+Alt+Y, No = Ctrl+Alt+N';
+        FTrayIcon.ShowBalloonHint;
+      end;
     end;
     if not Visible then
     begin
@@ -1199,6 +1256,9 @@ begin
       window (Windows Start/search) over the pill while waiting for an answer. }
     SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0,
       SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE);
+    { Topmost does not beat the Start/search flyout - it lives in a higher
+      window band - so when the popover is covered, step it aside. }
+    StepPillOutFromUnder;
   end
   else if FConfirmPinned then
   begin
@@ -1208,10 +1268,101 @@ begin
     Ex := DWORD(GetWindowLong(Handle, GWL_EXSTYLE));
     SetWindowLong(Handle, GWL_EXSTYLE,
       Longint(Ex and not FFWSExNoActivate));
+    DisableConfirmHotkeys;
+    RestorePillHome;
     if FConfirmAutoShown then
       Visible := False;
     FConfirmAutoShown := False;
   end;
+end;
+
+function TFFPopoverForm.PillIsCovered: Boolean;
+var
+  Pts: array[0..2] of TPoint;
+  W: HWND;
+  I: Integer;
+begin
+  { True unless a live point inside the strip still belongs to the popover;
+    WindowFromPoint answers in real z-order, so a higher-band shell flyout
+    shows up here even though the popover is topmost within the app band. }
+  Result := True;
+  if not Visible then
+    Exit;
+  Pts[0].X := Left + pnlBrain.Left + 4;
+  Pts[0].Y := Top + pnlBrain.Top + 4;
+  Pts[1].X := Left + pnlBrain.Left + pnlBrain.Width div 2;
+  Pts[1].Y := Top + pnlBrain.Top + pnlBrain.Height div 2;
+  Pts[2].X := Left + pnlBrain.Left + pnlBrain.Width - 4;
+  Pts[2].Y := Top + pnlBrain.Top + pnlBrain.Height - 4;
+  for I := 0 to 2 do
+  begin
+    W := WindowFromPoint(Pts[I]);
+    if (W = 0) or (GetAncestor(W, GA_ROOT) <> Handle) then
+      Exit(True);
+  end;
+  Result := False;
+end;
+
+procedure TFFPopoverForm.StepPillOutFromUnder;
+var
+  Fg: HWND;
+  FR: TRect;
+  Spot: TPoint;
+begin
+  { Move at most once per confirmation: the remembered home must not be
+    overwritten by an already-moved position. }
+  if FConfirmMoved then
+    Exit;
+  if not PillIsCovered then
+    Exit;
+  Fg := GetForegroundWindow;
+  if (Fg = 0) or (GetAncestor(Fg, GA_ROOT) = Handle) then
+    Exit;
+  if not GetWindowRect(Fg, FR) then
+    Exit;
+  FConfirmHomeLeft := Left;
+  FConfirmHomeTop := Top;
+  Spot := FFPillCorner(Screen.WorkAreaRect, Width, Height, [FR]);
+  Left := Spot.X;
+  Top := Spot.Y;
+  FConfirmMoved := True;
+  { Take the new spot to the top of the app band so the move is not itself
+    hidden behind a same-band window. }
+  SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0,
+    SWP_NOMOVE or SWP_NOSIZE or SWP_NOACTIVATE);
+end;
+
+procedure TFFPopoverForm.RestorePillHome;
+begin
+  if not FConfirmMoved then
+    Exit;
+  FConfirmMoved := False;
+  Left := FConfirmHomeLeft;
+  Top := FConfirmHomeTop;
+end;
+
+procedure TFFPopoverForm.EnableConfirmHotkeys;
+var
+  YesOk, NoOk: Boolean;
+begin
+  if FConfirmHotkeysIn then
+    Exit;
+  { Either registration may fail (another app owns the combo); the pill stays
+    usable either way, so both are tried and the flag says something is in. }
+  YesOk := RegisterHotKey(Handle, FFHotkeyConfirmYesId,
+    MOD_CONTROL or MOD_ALT or MOD_NOREPEAT, Ord('Y'));
+  NoOk := RegisterHotKey(Handle, FFHotkeyConfirmNoId,
+    MOD_CONTROL or MOD_ALT or MOD_NOREPEAT, Ord('N'));
+  FConfirmHotkeysIn := YesOk or NoOk;
+end;
+
+procedure TFFPopoverForm.DisableConfirmHotkeys;
+begin
+  if not FConfirmHotkeysIn then
+    Exit;
+  FConfirmHotkeysIn := False;
+  UnregisterHotKey(Handle, FFHotkeyConfirmYesId);
+  UnregisterHotKey(Handle, FFHotkeyConfirmNoId);
 end;
 
 procedure TFFPopoverForm.HandleFrame(const AEnv: TFFEnvelope);
@@ -1253,6 +1404,8 @@ procedure TFFPopoverForm.ReleaseSession;
 begin
   if FTimer <> nil then
     FTimer.Enabled := False;
+  { A confirmation cannot outlive the session it belongs to. }
+  DisableConfirmHotkeys;
   { Voice first: stopping closes the utterance and joins the WASAPI worker,
     so no chunk can reach the client being freed below; the captured session
     reference stays valid until the capture object is gone. }

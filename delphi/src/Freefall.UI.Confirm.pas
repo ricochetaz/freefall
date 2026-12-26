@@ -24,6 +24,9 @@
 
 interface
 
+uses
+  System.Types;
+
 const
   { Approvals arriving sooner than this after the pill appeared are ignored. }
   FFConfirmApproveSettleS = 0.5;
@@ -34,6 +37,10 @@ const
 
   { The floor the brain's countdown is clamped to (BuddyModel.requestConfirm). }
   FFConfirmMinTotalS = 1.0;
+
+  { Gap kept between the confirm pill and the work-area edge when it is moved
+    out from under a shell window (Start/search) that covers its usual spot. }
+  FFPillMargin = 12;
 
 type
   { What one call resolved, or refused to resolve, the pending confirm. The
@@ -87,6 +94,18 @@ type
   back to FFConfirmWaitDefaultCapS). Mirrors ClientSession.confirmWait. }
 function FFConfirmWait(ARequestedS, ALimitS: Double): Double;
 
+{ Top-left screen spot for the confirm pill: the first work-area corner in
+  order top-left, top-right, bottom-left, bottom-right whose FFPillMargin-
+  inset pill rectangle does not overlap any blocker; when every corner is
+  covered the bottom-right one is returned. A non-activating topmost window
+  still paints above the Start/search scrim, but the shell flyout is drawn in
+  a higher band than any app window, so the pill must step out from under it
+  to stay readable and answerable. Pure geometry: the caller passes the work
+  area (Screen.WorkAreaRect) and the covering rectangle (the foreground
+  window's). }
+function FFPillCorner(const AWork: TRect; APillW, APillH: Integer;
+  const ABlockers: array of TRect): TPoint;
+
 implementation
 
 function FFIsFinite(AValue: Double): Boolean;
@@ -116,6 +135,42 @@ begin
     Result := Asked
   else
     Result := Cap;
+end;
+
+function FFPillCorner(const AWork: TRect; APillW, APillH: Integer;
+  const ABlockers: array of TRect): TPoint;
+
+  function Clear(AX, AY: Integer): Boolean;
+  var
+    Pill, Hit: TRect;
+    I: Integer;
+  begin
+    Pill := Rect(AX, AY, AX + APillW, AY + APillH);
+    for I := 0 to High(ABlockers) do
+      if IntersectRect(Hit, Pill, ABlockers[I]) then
+        Exit(False);
+    Result := True;
+  end;
+
+var
+  X, Y: Integer;
+begin
+  X := AWork.Left + FFPillMargin;
+  Y := AWork.Top + FFPillMargin;
+  if Clear(X, Y) then
+    Exit(Point(X, Y));
+  X := AWork.Right - FFPillMargin - APillW;
+  Y := AWork.Top + FFPillMargin;
+  if Clear(X, Y) then
+    Exit(Point(X, Y));
+  X := AWork.Left + FFPillMargin;
+  Y := AWork.Bottom - FFPillMargin - APillH;
+  if Clear(X, Y) then
+    Exit(Point(X, Y));
+  { Every corner is covered (or the work area is tiny): the bottom-right one,
+    the popover's home, is as good a guess as any. }
+  Result := Point(AWork.Right - FFPillMargin - APillW,
+    AWork.Bottom - FFPillMargin - APillH);
 end;
 
 constructor TFFConfirmFlow.Create;
