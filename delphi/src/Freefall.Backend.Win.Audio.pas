@@ -28,6 +28,7 @@ const
   FFDataFlowCapture = 1;       { eCapture }
   FFRoleMultimedia = 1;        { eMultimedia endpoint role }
   FFShareModeShared = 0;       { AUDCLNT_SHAREMODE_SHARED }
+  FFStreamFlagsNone = 0;       { no AUDCLNT_STREAMFLAGS_* set }
 
   { The capture MVP format: mono 16-bit PCM at 48 kHz. Every chunk claims
     FFCaptureRate so the resampler has one known source rate. }
@@ -67,12 +68,15 @@ type
 
   { IAudioClient, methods up to GetService (the last one used): Initialize,
     through Start/Stop, then GetService for the capture client. Slot order is
-    the SDK order, every unused slot declared too. }
+    the SDK order, every unused slot declared too. Initialize takes StreamFlags
+    as its second parameter (audclnt.h and the windows crate 0.62.2 agree; the
+    original declaration here omitted it, which shifted every Win64 argument).}
   IFFAudioClient = interface(IUnknown)
     ['{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}']
-    function Initialize(AShareMode: Cardinal; ABufferDuration: Cardinal;
-      APeriodicity: Int64; const AFormat: TFFWaveFormatEx;
-      ASessionGuid: Pointer): HResult; stdcall;
+    function Initialize(AShareMode: Cardinal; AStreamFlags: Cardinal;
+      ABufferDuration: Cardinal; APeriodicity: Int64;
+      const AFormat: TFFWaveFormatEx; ASessionGuid: Pointer): HResult;
+      stdcall;
     function GetBufferSize(out ANumFrames: Cardinal): HResult; stdcall;
     function GetStreamLatency(out ALatency: Int64): HResult; stdcall;
     function GetCurrentPadding(out APadding: Cardinal): HResult; stdcall;
@@ -251,7 +255,8 @@ begin
         begin
           Step := 'client start';
           FFSetFmt(WFmt);
-          Hr := Client.Initialize(FFShareModeShared, 0, 0, WFmt, nil);
+          Hr := Client.Initialize(FFShareModeShared, FFStreamFlagsNone, 0, 0,
+            WFmt, nil);
           if Succeeded(Hr) then
             Hr := Client.Start;
           if Succeeded(Hr) then

@@ -37,7 +37,8 @@ uses
   System.Classes, System.SysUtils, System.SyncObjs, System.UITypes,
   Vcl.Buttons, Vcl.Controls, Vcl.Dialogs, Vcl.ExtCtrls, Vcl.Forms,
   Vcl.Graphics, Vcl.Menus, Vcl.StdCtrls, Winapi.Windows, Freefall.Backend,
-  Freefall.Audio.Capture, Freefall.Ink, Freefall.Client,
+  Freefall.Audio.Capture, Freefall.Audio.Playback, Freefall.Ink,
+  Freefall.Client,
   Freefall.Protocol.Envelope, Freefall.Protocol.Types,
   Freefall.Safety, Freefall.Transport, Freefall.Transport.Socket,
   Freefall.UI.Bridge, Freefall.UI.BrainProcess, Freefall.UI.Confirm,
@@ -45,7 +46,8 @@ uses
   Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.SettingsForm,
   Freefall.UI.BrainForm,
   Freefall.UI.TaskBook,
-  Freefall.Backend.Win.Audio, Freefall.Backend.Win.Ax,
+  Freefall.Backend.Win.Audio, Freefall.Backend.Win.Audio.Out,
+  Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
   Freefall.Backend.Win.Probe;
 
@@ -96,6 +98,10 @@ type
     { Stage-8 voice uplink: the push-to-talk orchestrator over the real WASAPI
       mic; nil outside a connected session. Ctrl+Space toggles it. }
     FCapture: TFFVoiceCapture;
+    { Stage-8c voice downlink: the playback orchestrator over the real WASAPI
+      render endpoint; nil outside a connected session. VoiceSink chunks land
+      here; Stop runs with the session teardown. }
+    FPlayback: TFFVoicePlayback;
     { Stage-7b ink overlay: layered window painting the board's live marks. }
     FOverlay: TFFOverlay;
     { Last live-mark count painted; -1 = nothing painted yet, so the next tick
@@ -192,6 +198,9 @@ type
     { Voice uplink: build/tear down the orchestrator; toggle push-to-talk. }
     procedure MakeVoiceCapture;
     procedure FreeVoiceCapture;
+    { Voice downlink: build/tear down the playback orchestrator. }
+    procedure MakeVoicePlayback;
+    procedure FreeVoicePlayback;
     procedure ToggleVoice;
   public
     constructor Create(AOwner: TComponent); override;
@@ -236,6 +245,7 @@ begin
   FConfirmHovering := False;
   FQuitRequested := False;
   FCapture := nil;
+  FPlayback := nil;
   FOverlay := nil;
   FLivePainted := -1;
 
@@ -822,9 +832,9 @@ begin
   { The bundled ink overlay is present in the GUI build, so the client may
     draw - declare the draw capability. }
   Cfg.InkOverlay := True;
-  { Voice playback (WASAPI/SAPI) is not wired yet (stage 8c), so the client
-    cannot honour voice_out: keep the capability off and the brain silent. }
-  Cfg.VoiceOut := False;
+  { Voice playback is wired (stage 8c): the client plays voice_out frames on
+    the default WASAPI render endpoint, so declare the capability. }
+  Cfg.VoiceOut := True;
   StartConnectWorker(AUrl, Cfg, Backs);
 end;
 
@@ -995,6 +1005,17 @@ begin
   { Voice uplink for this session: the real WASAPI mic behind the
     orchestrator. It stays idle until Ctrl+Space (push-to-talk). }
   MakeVoiceCapture;
+  { Voice downlink for this session: voice_out frames land on the speaker
+    orchestrator. A dead speaker is only a warning - the session lives on
+    without voice-out. }
+  MakeVoicePlayback;
+  Client.VoiceSink := procedure(const APcm: TBytes)
+    begin
+      { Runs on the pump thread; the orchestrator resamples and queues, so
+        this never blocks. Chunks after Stop are dropped silently. }
+      if FPlayback <> nil then
+        FPlayback.Write(APcm);
+    end;
   { Bring up the ink overlay for this session; the empty FLiveLast against a
     live board forces the first refresh. }
   if FOverlay = nil then
@@ -1082,6 +1103,10 @@ begin
     so no chunk can reach the client being freed below; the captured session
     reference stays valid until the capture object is gone. }
   FreeVoiceCapture;
+  { Downlink next: Stop joins the render worker and clears the queue before
+    the speakers go away; the sink closure already stopped firing after this
+    client died. }
+  FreeVoicePlayback;
   if FClient <> nil then
   begin
     { Freeing the client releases the socket transport: shutdown closes the
@@ -1259,6 +1284,37 @@ begin
     FCapture.Stop(Err);
   FCapture.Free;
   FCapture := nil;
+end;
+
+procedure TFFPopoverForm.MakeVoicePlayback;
+var
+  Err: string;
+  Dev: IFFAudioOut;
+begin
+  FreeVoicePlayback;
+  { Build the speaker orchestrator at the one rate the device exposes. A
+    failure (no speaker, device busy) is a warning only: the session keeps
+    running without voice-out. }
+  Dev := FFMakeWASAPIAudioOut(Err);
+  FPlayback := TFFVoicePlayback.Create(Dev, FFPlaybackRate);
+  if not FPlayback.Start(Err) then
+  begin
+    FPlayback.Free;
+    FPlayback := nil;
+    MessageDlg('Voice playback unavailable: ' + Err, mtWarning, [mbOk], 0);
+  end;
+end;
+
+procedure TFFPopoverForm.FreeVoicePlayback;
+begin
+  if FPlayback <> nil then
+  begin
+    { Stop joins the render worker before the device object dies; VoiceSink
+      keeps working after this point only to drop late chunks. }
+    FPlayback.Stop;
+    FPlayback.Free;
+    FPlayback := nil;
+  end;
 end;
 
 procedure TFFPopoverForm.ToggleVoice;
