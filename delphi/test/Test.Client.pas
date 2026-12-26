@@ -28,6 +28,10 @@ type
     [Test]
     procedure StartSendsCreateAndStoresSession;
     [Test]
+    procedure StartStoresProviderFromSessionCreated;
+    [Test]
+    procedure StartProviderStaysEmptyWhenAbsent;
+    [Test]
     procedure StartOrdersBoundDisplayFirstWhenPrivate;
     [Test]
     procedure StartTimesOutWithoutBrain;
@@ -246,6 +250,51 @@ begin
       Env.Free;
     end;
     Assert.IsTrue(C.QueueCount = 0, 'queue empty after start');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.StartStoresProviderFromSessionCreated;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Err: string;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-7');
+    FFWriteString(Data, 'brain', 'test-brain');
+    FFWriteString(Data, 'provider', 'ollama:llama3');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-7'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(C.Provider = 'ollama:llama3',
+      'the provider of session.created reaches the client');
+  finally
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.StartProviderStaysEmptyWhenAbsent;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Data: TJSONObject;
+  Err: string;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-8');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-8'), Err));
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(C.Provider = '',
+      'session.created without a provider stays empty');
   finally
     C.Free;
   end;

@@ -95,6 +95,9 @@ type
     FId: UInt64;
     FSession: string;
     FHasSession: Boolean;
+    { The provider the brain reported on session.created ('vendor:model'),
+      empty when the field is absent or null. }
+    FProvider: string;
     FSaid: TArray<string>;
     FBrainLog: TArray<string>;
     FFinished: TList<TFFCommandResult>;
@@ -222,6 +225,7 @@ type
 
     property Session: string read FSession;
     property HasSession: Boolean read FHasSession;
+    property Provider: string read FProvider;
     property Mode: TFFMode read FCfg.Mode;
     property Display: Cardinal read FCfg.Display;
     property Stopped: Boolean read GetStopped;
@@ -284,6 +288,7 @@ begin
   FId := 0;
   FSession := '';
   FHasSession := False;
+  FProvider := '';
   SetLength(FSaid, 0);
   SetLength(FBrainLog, 0);
   FFinished := TList<TFFCommandResult>.Create;
@@ -766,6 +771,7 @@ function TFFClient.HandleOne(const AEnv: TFFEnvelope;
 var
   ET: string;
   Sess: string;
+  Prov: string;
   Lbl: TFFLabelUpdated;
   Released: TFFStringArray;
   Ev: TFFCommandsEvent;
@@ -796,6 +802,10 @@ begin
     end;
     FSession := Sess;
     FHasSession := True;
+    { Nullable: FFReadString leaves Prov empty when the field is absent,
+      null, or not a string, and that is a legal session.created. }
+    FFReadString(AEnv.Data, 'provider', Prov);
+    FProvider := Prov;
   end
   else if ET = 'computer.label.updated' then
   begin

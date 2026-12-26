@@ -11,7 +11,7 @@
   The layout mirrors PopoverView.swift: header (brand + status dot + word), a
   brain note strip, the ask field, the mode segments with their hint note, the
   Recent rows (FFRecentCount of them + an empty hint) and the footer
-  (History/Settings/Quit). Controls are built in code; the form starts hidden
+  (History/Settings/Brain/Quit). Controls are built in code; the form starts hidden
   in the tray and pops up under the tray icon.
 
   The live-connect slice wires the shell to a real session: btnConnect hands
@@ -43,6 +43,7 @@ uses
   Freefall.UI.Bridge, Freefall.UI.BrainProcess, Freefall.UI.Confirm,
   Freefall.UI.Overlay,
   Freefall.UI.Popover, Freefall.UI.Settings, Freefall.UI.SettingsForm,
+  Freefall.UI.BrainForm,
   Freefall.UI.TaskBook,
   Freefall.Backend.Win.Audio, Freefall.Backend.Win.Ax,
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
@@ -137,7 +138,7 @@ type
     FRowAgo: array[0..2] of TLabel;
 
     { Footer }
-    btnHistory, btnSettings, btnQuit: TButton;
+    btnHistory, btnSettings, btnBrain, btnQuit: TButton;
 
     { Tray }
     FTrayIcon: TTrayIcon;
@@ -151,6 +152,7 @@ type
     procedure FormKeyDown(Sender: TObject; var Key: Word; Shift: TShiftState);
     procedure QuitClicked(Sender: TObject);
     procedure SettingsClicked(Sender: TObject);
+    procedure BrainClicked(Sender: TObject);
     procedure ConfirmYesClicked(Sender: TObject);
     procedure ConfirmNoClicked(Sender: TObject);
     function ConfirmMouseInside: Boolean;
@@ -443,8 +445,8 @@ begin
     FRowAgo[I].Font.Color := clGray;
   end;
 
-  { Footer: History / Settings / Quit. History and Settings open the windows
-    of later slices; Quit terminates the app. }
+  { Footer: History / Settings / Brain / Quit. History opens nothing yet;
+    Settings and Brain open their dialogs; Quit terminates the app. }
   btnHistory := TButton.Create(Self);
   btnHistory.Parent := Self;
   btnHistory.Left := 10;
@@ -464,6 +466,15 @@ begin
   btnSettings.Height := 24;
   btnSettings.Caption := 'Settings';
   btnSettings.OnClick := SettingsClicked;
+
+  btnBrain := TButton.Create(Self);
+  btnBrain.Parent := Self;
+  btnBrain.Left := 156;
+  btnBrain.Top := 330;
+  btnBrain.Width := 60;
+  btnBrain.Height := 24;
+  btnBrain.Caption := 'Brain';
+  btnBrain.OnClick := BrainClicked;
 
   btnQuit := TButton.Create(Self);
   btnQuit.Parent := Self;
@@ -731,6 +742,13 @@ begin
   FSettings := NewSettings;
   SaveSettings;
   RefreshAll;
+end;
+
+procedure TFFPopoverForm.BrainClicked(Sender: TObject);
+begin
+  { The dialog owns its own brain handle and config writes (config.toml);
+    closing it just closes the window, and the settings.ini stays here. }
+  FFShowBrain(FSettings);
 end;
 
 procedure TFFPopoverForm.AskClicked(Sender: TObject);

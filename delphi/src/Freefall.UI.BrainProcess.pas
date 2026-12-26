@@ -30,7 +30,7 @@
 interface
 
 uses
-  System.Generics.Collections, System.IOUtils, System.SyncObjs,
+  System.Generics.Collections, System.IOUtils, System.SyncObjs, System.Types,
   Freefall.Protocol.Types;
 
 const
@@ -174,6 +174,20 @@ function FFBrainListening(const AHost: string; APort: Integer): Boolean;
   as before. AErr only for a bad URL or a brain that fails to come up. }
 function FFEnsureBrain(const AUrl, AExe: string; AWaitMs: Integer;
   out ABrain: TFFStartedBrain; out AErr: string): Boolean;
+
+{ The owner process id behind whatever listens at the address: 0 when
+  nothing listens there, AErr on a lookup failure. AHost is an address
+  literal from FFBrainAddressFromUrl; '::1' is refused with AErr (the
+  IPv4 listening table only). Powers "stop the brain even when this
+  client did not start it". }
+function FFListeningPid(const AHost: string; APort: Integer;
+  out AErr: string): DWORD;
+
+{ The executable path behind a process id; '' when it cannot be read. }
+function FFProcessTextName(APID: DWORD): string;
+
+{ End a process by id; False with AErr when it cannot be opened or ended. }
+function FFKillPid(APID: DWORD; out AErr: string): Boolean;
 
 implementation
 
@@ -510,6 +524,150 @@ begin
   V4.sin_port := FFNet16(Word(APort));
   V4.sin_addr.S_addr := inet_addr('127.0.0.1');
   Result := FFProbe(AF_INET, V4, SizeOf(V4));
+end;
+
+{ ------------------------------------------------------------------ }
+{ The live part: stop by listening port. The table comes from
+  GetExtendedTcpTable (iphlpapi.dll), declared statically like the
+  WinHTTP half of Freefall.Transport.WinHttp - no import library, and
+  no name-based GetProcAddress in the middle (verified misbehaving in
+  the runner on this machine). Mingw-w64 layout for MIB_TCPROW_OWNER_PID:
+  state 0, local addr 4, local port 8, remote addr 12, remote port 16,
+  owning pid 20; 24-byte rows after the entry count. Ports travel in
+  network order (FFNet16), addresses in network byte order, so the
+  inet_addr() value compares as-is. }
+
+const
+  FF_TCP_TABLE_OWNER_PID_LISTENER = 3;
+    { mstcpapi TCP_TABLE_OWNER_PID_LISTENER: listening rows only }
+  FF_MIB_TCP_STATE_LISTEN = 2;
+    { MIB_TCP_STATE_LISTEN }
+
+type
+  TFFMibTcpRowOwnerPid = record
+    dwState: DWORD;
+    dwLocalAddr: DWORD;
+    dwLocalPort: DWORD;
+    dwRemoteAddr: DWORD;
+    dwRemotePort: DWORD;
+    dwOwningPid: DWORD;
+  end;
+  PFFMibTcpRowOwnerPid = ^TFFMibTcpRowOwnerPid;
+
+function GetExtendedTcpTable(pTcpTable: Pointer; pdwBufSize: PDWORD;
+  bOrder: BOOL; ulAf: ULONG; TableClass: ULONG; Reserved: ULONG): DWORD;
+  stdcall; external 'iphlpapi.dll' name 'GetExtendedTcpTable';
+
+function QueryFullProcessImageNameW(hProcess: THandle; dwFlags: DWORD;
+  lpExeName: PWideChar; lpdwSize: PDWORD): BOOL;
+  stdcall; external 'kernel32.dll' name 'QueryFullProcessImageNameW';
+
+function FFListeningPid(const AHost: string; APort: Integer;
+  out AErr: string): DWORD;
+var
+  Size: DWORD;
+  Table: Pointer;
+  I: Integer;
+  Code: DWORD;
+  Row: PFFMibTcpRowOwnerPid;
+  WantAddr: DWORD;
+begin
+  AErr := '';
+  Result := 0;
+  if SameText(AHost, '::1') then
+  begin
+    AErr := 'stopping by port only knows IPv4; a ::1 brain must be ' +
+      'stopped the way it was started';
+    Exit;
+  end;
+  if (APort < 1) or (APort > 65535) then
+  begin
+    AErr := 'the port is out of range';
+    Exit;
+  end;
+  Size := 0;
+  Code := GetExtendedTcpTable(nil, @Size, False, AF_INET,
+    FF_TCP_TABLE_OWNER_PID_LISTENER, 0);
+  if Code <> ERROR_INSUFFICIENT_BUFFER then
+  begin
+    AErr := 'the listening-table lookup failed (win32 code ' +
+      IntToStr(Code) + ')';
+    Exit;
+  end;
+  Table := VirtualAlloc(nil, Size, MEM_COMMIT, PAGE_READWRITE);
+  if Table = nil then
+  begin
+    AErr := 'the listening table will not fit in memory';
+    Exit;
+  end;
+  try
+    Code := GetExtendedTcpTable(Table, @Size, False, AF_INET,
+      FF_TCP_TABLE_OWNER_PID_LISTENER, 0);
+    if Code <> 0 then
+    begin
+      AErr := 'the listening table read failed (win32 code ' +
+        IntToStr(Code) + ')';
+      Exit;
+    end;
+    WantAddr := DWORD(inet_addr(PAnsiChar(AnsiString(AHost))));
+    for I := 0 to Integer(PDWORD(Table)^) - 1 do
+    begin
+      Row := PFFMibTcpRowOwnerPid(PByte(Table) + 4 +
+        I * SizeOf(TFFMibTcpRowOwnerPid));
+      if (Row.dwState = FF_MIB_TCP_STATE_LISTEN) and
+        (Row.dwLocalPort = DWORD(FFNet16(Word(APort)))) and
+        (Row.dwLocalAddr = WantAddr) then
+      begin
+        Result := Row.dwOwningPid;
+        Break;
+      end;
+    end;
+  finally
+    VirtualFree(Table, 0, MEM_RELEASE);
+  end;
+end;
+
+function FFProcessTextName(APID: DWORD): string;
+var
+  H: THandle;
+  Buf: array[0..511] of WideChar;
+  Len: DWORD;
+begin
+  Result := '';
+  H := OpenProcess($1000, False, APID);  { PROCESS_QUERY_LIMITED_INFORMATION }
+  if H = 0 then
+    Exit;
+  try
+    FillChar(Buf, SizeOf(Buf), 0);
+    Len := 512;
+    if QueryFullProcessImageNameW(H, 0, @Buf[0], @Len) then
+      Result := string(PWideChar(@Buf[0]));
+  finally
+    CloseHandle(H);
+  end;
+end;
+
+function FFKillPid(APID: DWORD; out AErr: string): Boolean;
+var
+  H: THandle;
+begin
+  AErr := '';
+  Result := False;
+  H := OpenProcess(PROCESS_TERMINATE, False, APID);
+  if H = 0 then
+  begin
+    AErr := 'cannot open process ' + IntToStr(APID) + ': ' +
+      SysErrorMessage(GetLastError);
+    Exit;
+  end;
+  try
+    Result := TerminateProcess(H, 0);
+    if not Result then
+      AErr := 'cannot stop process ' + IntToStr(APID) + ': ' +
+        SysErrorMessage(GetLastError);
+  finally
+    CloseHandle(H);
+  end;
 end;
 
 { ------------------------------------------------------------------ }

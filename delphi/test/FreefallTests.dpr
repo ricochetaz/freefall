@@ -30,6 +30,7 @@ uses
   Test.Settings,
   Test.Credentials,
   Test.BrainProcess,
+  Test.BrainConfig,
   Test.ConfirmFlow,
   Test.Onboarding,
   Test.TaskBook,
@@ -70,6 +71,7 @@ begin
     TDUnitX.RegisterTestFixture(TSettingsTests);
     TDUnitX.RegisterTestFixture(TCredentialTests);
     TDUnitX.RegisterTestFixture(TBrainProcessTests);
+    TDUnitX.RegisterTestFixture(TBrainConfigTests);
     TDUnitX.RegisterTestFixture(TConfirmFlowTests);
     TDUnitX.RegisterTestFixture(TOnboardingTests);
     TDUnitX.RegisterTestFixture(TTaskBookTests);
