@@ -1190,10 +1190,20 @@ begin
     Err := '';
     Assert.IsTrue(C.Pump(0, EvType, Err), Err);
 
+    { speech_fallback rides along: the frame must still parse and log }
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'code', 'audio');
+    FFWriteString(Data, 'message', 'No key for OpenAI speech. See Settings.');
+    FFWriteBool(Data, 'speech_fallback', True);
+    Assert.IsTrue(B.SendText(BrainFrame('error', Data, 's-42'), Err));
+    Err := '';
+    Assert.IsTrue(C.Pump(0, EvType, Err), Err);
+
     Assert.IsTrue(Length(C.Said) = 1);
     Assert.IsTrue(C.Said[0] = 'hello there');
-    Assert.IsTrue(Length(C.BrainLog) = 1);
+    Assert.IsTrue(Length(C.BrainLog) = 2);
     Assert.IsTrue(C.BrainLog[0] = 'brain error stale_target: gone missing');
+    Assert.IsTrue(C.BrainLog[1] = 'brain error audio: No key for OpenAI speech. See Settings.');
   finally
     C.Free;
   end;

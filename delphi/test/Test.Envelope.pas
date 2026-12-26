@@ -15,6 +15,7 @@ type
     [Test] procedure WrongFieldTypesAreRejected;
     [Test] procedure NullSessionAndTsRoundTrip;
     [Test] procedure SayPayloadRoundTrip;
+    [Test] procedure ErrorPayloadSpeechFallbackRoundTrip;
   end;
 
 implementation
@@ -130,6 +131,35 @@ begin
     FFWriteString(Data, 'text', 'hello');
     Assert.IsTrue(FFReadSay(Data, Say));
     Assert.AreEqual('hello', Say.Text);
+  finally
+    Data.Free;
+  end;
+end;
+
+procedure TEnvelopeTests.ErrorPayloadSpeechFallbackRoundTrip;
+var
+  Data: TJSONObject;
+  ErrRec: TFFError;
+begin
+  Data := TJSONObject.Create;
+  try
+    FFWriteString(Data, 'code', 'audio');
+    FFWriteString(Data, 'message', 'No key for OpenAI speech. See Settings.');
+    FFWriteBool(Data, 'speech_fallback', True);
+    Assert.IsTrue(FFReadError(Data, ErrRec));
+    Assert.AreEqual('audio', ErrRec.Code);
+    Assert.AreEqual('No key for OpenAI speech. See Settings.', ErrRec.Message);
+    Assert.IsTrue(ErrRec.SpeechFallback);
+  finally
+    Data.Free;
+  end;
+
+  Data := TJSONObject.Create;
+  try
+    FFWriteString(Data, 'code', 'stale_target');
+    FFWriteString(Data, 'message', 'gone missing');
+    Assert.IsTrue(FFReadError(Data, ErrRec));
+    Assert.IsFalse(ErrRec.SpeechFallback);
   finally
     Data.Free;
   end;

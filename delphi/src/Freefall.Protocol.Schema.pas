@@ -247,7 +247,8 @@ begin
   Add('InputTextAppend', 'input.text.append', [
     StringField('text', True),
     BoolField('routine_only'),
-    BoolField('replay')
+    BoolField('replay'),
+    BoolField('spoken')
   ]);
 
   Add('CommandResult', '', [
@@ -490,7 +491,8 @@ begin
 
   Add('Error', 'error', [
     StringField('code', True),
-    StringField('message', True)
+    StringField('message', True),
+    BoolField('speech_fallback')
   ]);
 
   Add('LiveState', 'live.state', [

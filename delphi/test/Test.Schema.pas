@@ -17,6 +17,8 @@ type
     [Test] procedure UnknownEventTypeIsRejected;
     [Test] procedure AbsentOptionalFieldsAreAccepted;
     [Test] procedure DisplayScaleMustBeGreaterThanZero;
+    [Test] procedure SpeechFallbackFlagIsAcceptedOnError;
+    [Test] procedure SpokenFlagIsAcceptedOnTextInput;
   end;
 
 implementation
@@ -169,6 +171,43 @@ begin
     Assert.IsTrue(Err <> '');
   finally
     Disp2.Free;
+  end;
+end;
+
+{ Protocol lockstep: an error frame may carry speech_fallback (optional
+  bool) - strict validation must accept it, not reject the frame. }
+procedure TSchemaTests.SpeechFallbackFlagIsAcceptedOnError;
+var
+  Data: TJSONObject;
+  Err: string;
+begin
+  Data := TJSONObject.Create;
+  try
+    Data.AddPair('code', TJSONString.Create('audio'));
+    Data.AddPair('message', TJSONString.Create('No key for OpenAI speech.'));
+    Data.AddPair('speech_fallback', TJSONBool.Create(True));
+    Assert.IsTrue(FFCheckObject('Error', Data, Err));
+    Assert.AreEqual('', Err);
+  finally
+    Data.Free;
+  end;
+end;
+
+{ Protocol lockstep: text input may carry spoken - the client transcribed a
+  push-to-talk on device after the brain answered error speech_fallback. }
+procedure TSchemaTests.SpokenFlagIsAcceptedOnTextInput;
+var
+  Data: TJSONObject;
+  Err: string;
+begin
+  Data := TJSONObject.Create;
+  try
+    Data.AddPair('text', TJSONString.Create('open safari'));
+    Data.AddPair('spoken', TJSONBool.Create(True));
+    Assert.IsTrue(FFCheckEvent('input.text.append', Data, Err));
+    Assert.AreEqual('', Err);
+  finally
+    Data.Free;
   end;
 end;
 

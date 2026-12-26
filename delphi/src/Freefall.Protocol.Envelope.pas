@@ -173,6 +173,9 @@ type
   TFFError = record
     Code: string;
     Message: string;
+    { Push-to-talk only: the brain could not transcribe the recording, so the
+      client may transcribe its own copy on device (Optional<bool> in Rust). }
+    SpeechFallback: Boolean;
   end;
 
   TFFConfirmRequest = record
@@ -924,6 +927,7 @@ begin
     Exit(False);
   FFReadString(Data, 'code', ErrRec.Code);
   FFReadString(Data, 'message', ErrRec.Message);
+  FFReadBool(Data, 'speech_fallback', ErrRec.SpeechFallback);
   Result := True;
 end;
 
