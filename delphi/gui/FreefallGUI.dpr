@@ -10,7 +10,7 @@
 
 uses
   Vcl.Forms,
-  Freefall.UI.PopoverForm;
+  Freefall.UI.PopoverForm in '..\src\Freefall.UI.PopoverForm.pas';
 
 var
   GUI: TFFPopoverForm;

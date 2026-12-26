@@ -47,6 +47,8 @@ uses
   Freefall.Backend.Win.Capture, Freefall.Backend.Win.Input,
   Freefall.Backend.Win.Probe;
 
+{$R *.dfm}
+
 const
   { The popover box size (PopoverView.swift fixes width 360). }
   FFPopoverWidth = 360;
