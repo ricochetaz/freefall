@@ -115,6 +115,22 @@ type
     property Running: Boolean read FRunning;
   end;
 
+  { Speaker for the voice downlink (stage 8c): records the start rate, every
+    written chunk, and the stops; can be told to refuse the start. Written
+    chunks stay in Written for inspection. }
+  TFakeAudioOut = class(TInterfacedObject, IFFAudioOut)
+  public
+    FailStart: Boolean;
+    StartCount: Integer;
+    StopCount: Integer;
+    WriteCount: Integer;
+    StartedRate: Integer;
+    Written: TArray<TBytes>;
+    function Start(ARate: Integer; out AErr: string): Boolean;
+    procedure Write(const APcm: TBytes);
+    procedure Stop;
+  end;
+
   { All four fakes plus the boxed backends, so a test can inspect any of them. }
   TFFFakeBackends = record
     Backends: TFFBackends;
@@ -434,6 +450,33 @@ begin
   Chunk.Rate := ARate;
   Chunk.Pcm := APcm;
   FHook(Chunk);
+end;
+
+{ TFakeAudioOut }
+
+function TFakeAudioOut.Start(ARate: Integer; out AErr: string): Boolean;
+begin
+  Inc(StartCount);
+  AErr := '';
+  if FailStart then
+  begin
+    AErr := 'fake speaker refused to start';
+    Exit(False);
+  end;
+  StartedRate := ARate;
+  Result := True;
+end;
+
+procedure TFakeAudioOut.Write(const APcm: TBytes);
+begin
+  Inc(WriteCount);
+  SetLength(Written, WriteCount);
+  Written[WriteCount - 1] := APcm;
+end;
+
+procedure TFakeAudioOut.Stop;
+begin
+  Inc(StopCount);
 end;
 
 { factory }

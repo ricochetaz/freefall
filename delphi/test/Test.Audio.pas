@@ -1,16 +1,18 @@
 ﻿unit Test.Audio;
 
 { Resampler tests: pure PCM16 mono resampling to the voice target rate, plus
-  the little-endian byte wire wrapper; and the push-to-talk orchestrator
-  (TFFVoiceCapture) driven through a fake mic. Headless - no Win32, runs on
-  the console harness. Mirrors the stage 8b core + capture seam. }
+  the little-endian byte wire wrapper; the push-to-talk orchestrator
+  (TFFVoiceCapture) driven through a fake mic; and the playback orchestrator
+  (TFFVoicePlayback) driven through a fake speaker. Headless - no Win32, runs
+  on the console harness. Mirrors the stage 8b core + capture seam and the
+  stage 8c playback seam. }
 
 interface
 
 uses
   DUnitX.TestFramework, System.SysUtils, Freefall.Audio.Resample,
-  Freefall.Audio.Capture, Freefall.Protocol.Media, Freefall.Backend,
-  Freefall.Backend.Fakes;
+  Freefall.Audio.Capture, Freefall.Audio.Playback, Freefall.Protocol.Media,
+  Freefall.Backend, Freefall.Backend.Fakes;
 
 type
   [TestFixture]
@@ -56,6 +58,27 @@ type
     procedure EmptyChunkIsDroppedAndStreamSurvives;
     [Test]
     procedure BadRateChunkIsDroppedAndStreamSurvives;
+  end;
+
+  { Voice-downlink playback orchestrator: the fake speaker records the
+    start rate and every written chunk (stage 8c). }
+  [TestFixture]
+  TFFVoicePlaybackTests = class
+  public
+    [Test]
+    procedure StartOpensSpeakerAtItsRate;
+    [Test]
+    procedure WritesAreResampledToDeviceRate;
+    [Test]
+    procedure TargetRatePassthroughKeepsBytes;
+    [Test]
+    procedure LateWritesAreDroppedAndStopIsIdempotent;
+    [Test]
+    procedure EmptyWritesAreSkippedAndStreamSurvives;
+    [Test]
+    procedure SpeakerStartFailurePropagates;
+    [Test]
+    procedure StartTwiceIsRejected;
   end;
 
 implementation
@@ -407,6 +430,158 @@ begin
     Assert.IsTrue(EndCount = 1, 'utterance closed once');
   finally
     Cap.Free;
+  end;
+end;
+
+procedure TFFVoicePlaybackTests.StartOpensSpeakerAtItsRate;
+var
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Err: string;
+begin
+  Speaker := TFakeAudioOut.Create;
+  Playback := TFFVoicePlayback.Create(Speaker, 48000);
+  try
+    Assert.IsTrue(Playback.Start(Err), Err);
+    Assert.IsTrue(Playback.Running, 'running after start');
+    Assert.IsTrue(Speaker.StartCount = 1, 'speaker started once');
+    Assert.IsTrue(Speaker.StartedRate = 48000, 'started at the device rate');
+  finally
+    Playback.Free;
+  end;
+end;
+
+procedure TFFVoicePlaybackTests.WritesAreResampledToDeviceRate;
+var
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Err: string;
+  WirePcm: TBytes;
+  Dec: TArray<Integer>;
+begin
+  Speaker := TFakeAudioOut.Create;
+  Playback := TFFVoicePlayback.Create(Speaker, 48000);
+  try
+    Assert.IsTrue(Playback.Start(Err), Err);
+    WirePcm := FFEncodePcm16([1000, 2000]);  { two samples at 24 kHz }
+    Playback.Write(WirePcm);
+    Assert.IsTrue(Speaker.WriteCount = 1, 'one chunk played');
+    FFDecodePcm16(Speaker.Written[0], 0, Dec);
+    Assert.IsTrue(Length(Dec) = 4, '24 kHz -> 48 kHz doubles the samples');
+    Assert.IsTrue((Dec[0] = 1000) and (Dec[1] = 1500) and (Dec[2] = 2000)
+      and (Dec[3] = 2000), 'linear interpolation, tail held');
+  finally
+    Playback.Free;
+  end;
+end;
+
+procedure TFFVoicePlaybackTests.TargetRatePassthroughKeepsBytes;
+var
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Err: string;
+  WirePcm: TBytes;
+  Dec: TArray<Integer>;
+begin
+  Speaker := TFakeAudioOut.Create;
+  Playback := TFFVoicePlayback.Create(Speaker, FFVoiceTargetRate);
+  try
+    Assert.IsTrue(Playback.Start(Err), Err);
+    WirePcm := FFEncodePcm16([7, -7, 32767]);
+    Playback.Write(WirePcm);
+    Assert.IsTrue(Speaker.WriteCount = 1, 'one chunk played');
+    Assert.IsTrue(Length(Speaker.Written[0]) = Length(WirePcm),
+      'byte count preserved');
+    FFDecodePcm16(Speaker.Written[0], 0, Dec);
+    Assert.IsTrue((Length(Dec) = 3) and (Dec[0] = 7) and (Dec[1] = -7)
+      and (Dec[2] = 32767), 'samples unchanged at equal rates');
+  finally
+    Playback.Free;
+  end;
+end;
+
+procedure TFFVoicePlaybackTests.LateWritesAreDroppedAndStopIsIdempotent;
+var
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Err: string;
+  Pcm: TBytes;
+begin
+  Speaker := TFakeAudioOut.Create;
+  Playback := TFFVoicePlayback.Create(Speaker, 48000);
+  try
+    Pcm := FFEncodePcm16([1, 2, 3, 4]);
+    Playback.Write(Pcm);  { before Start: dropped }
+    Assert.IsTrue(Speaker.WriteCount = 0, 'nothing played before Start');
+    Assert.IsTrue(Playback.Start(Err), Err);
+    Playback.Stop;
+    Playback.Stop;
+    Assert.IsTrue(Speaker.StopCount = 1, 'Stop is idempotent');
+    Playback.Write(Pcm);  { after Stop: dropped }
+    Assert.IsTrue(Speaker.WriteCount = 0, 'nothing played after Stop');
+    Assert.IsFalse(Playback.Running, 'not running after Stop');
+  finally
+    Playback.Free;
+  end;
+end;
+
+procedure TFFVoicePlaybackTests.EmptyWritesAreSkippedAndStreamSurvives;
+var
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Err: string;
+  EmptyPcm: TBytes;
+begin
+  Speaker := TFakeAudioOut.Create;
+  Playback := TFFVoicePlayback.Create(Speaker, 48000);
+  try
+    Assert.IsTrue(Playback.Start(Err), Err);
+    Playback.Write(EmptyPcm);  { empty payload: nothing to play }
+    Assert.IsTrue(Speaker.WriteCount = 0, 'empty chunk writes nothing');
+    Assert.IsTrue(Playback.Running, 'still running after empty chunk');
+    Playback.Write(FFEncodePcm16([0, 1000]));
+    Assert.IsTrue(Speaker.WriteCount = 1, 'next real chunk still plays');
+  finally
+    Playback.Free;
+  end;
+end;
+
+procedure TFFVoicePlaybackTests.SpeakerStartFailurePropagates;
+var
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Err: string;
+begin
+  Speaker := TFakeAudioOut.Create;
+  Speaker.FailStart := True;
+  Playback := TFFVoicePlayback.Create(Speaker, 48000);
+  try
+    Assert.IsFalse(Playback.Start(Err), 'start fails when speaker refuses');
+    Assert.IsTrue(Err <> '', 'error message present');
+    Assert.IsFalse(Playback.Running, 'not running after failed start');
+    Playback.Write(FFEncodePcm16([1, 2]));  { dropped: not running }
+    Assert.IsTrue(Speaker.WriteCount = 0, 'nothing written');
+  finally
+    Playback.Free;
+  end;
+end;
+
+procedure TFFVoicePlaybackTests.StartTwiceIsRejected;
+var
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Err: string;
+begin
+  Speaker := TFakeAudioOut.Create;
+  Playback := TFFVoicePlayback.Create(Speaker, 48000);
+  try
+    Assert.IsTrue(Playback.Start(Err), 'first start ok');
+    Assert.IsFalse(Playback.Start(Err), 'second start rejected');
+    Assert.IsTrue(Err <> '', 'error message present');
+    Assert.IsTrue(Speaker.StartCount = 1, 'speaker started once');
+    Assert.IsTrue(Playback.Running, 'still running');
+  finally
+    Playback.Free;
   end;
 end;
 

@@ -51,6 +51,7 @@ begin
     TDUnitX.RegisterTestFixture(TTypesTests);
     TDUnitX.RegisterTestFixture(TAudioTests);
     TDUnitX.RegisterTestFixture(TFFVoiceCaptureTests);
+    TDUnitX.RegisterTestFixture(TFFVoicePlaybackTests);
     TDUnitX.RegisterTestFixture(TInkTests);
     TDUnitX.RegisterTestFixture(TInkRenderTests);
     TDUnitX.RegisterTestFixture(TJsonTests);

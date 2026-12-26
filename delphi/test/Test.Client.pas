@@ -17,7 +17,7 @@ uses
   Freefall.Protocol.Envelope, Freefall.Transport, Freefall.Safety,
   Freefall.Session, Freefall.Privacy, Freefall.Backend,
   Freefall.Backend.Fakes, Freefall.Client, Freefall.Audio.Capture,
-  Freefall.UI.Confirm;
+  Freefall.Audio.Playback, Freefall.UI.Confirm;
 
 type
   TClientTests = class
@@ -105,6 +105,8 @@ type
     procedure VoiceOutCapabilityJoinsTheList;
     [Test]
     procedure VoiceUplinkFlowsThroughTheCapture;
+    [Test]
+    procedure VoiceOutFlowsThroughThePlayback;
   end;
 
 implementation
@@ -2075,6 +2077,57 @@ begin
     end;
   finally
     Cap.Free;
+    C.Free;
+  end;
+end;
+
+procedure TClientTests.VoiceOutFlowsThroughThePlayback;
+var
+  C: TFFClient;
+  B: IFFTransport;
+  Fab: TFFFakeBackends;
+  Speaker: TFakeAudioOut;
+  Playback: TFFVoicePlayback;
+  Data: TJSONObject;
+  Json, Err, EvType: string;
+  Header: TFFMediaHeader;
+  Frame, Pcm: TBytes;
+  Dec: TArray<Integer>;
+begin
+  MakeClient(C, B, Fab, fmDryRun, cpDeny, '', False, 1, False, False, True);
+  try
+    Data := TJSONObject.Create;
+    FFWriteString(Data, 'session', 's-vozplay');
+    FFWriteString(Data, 'brain', 'test-brain');
+    Assert.IsTrue(B.SendText(BrainFrame('session.created', Data, 's-vozplay'), Err),
+      Err);
+    Speaker := TFakeAudioOut.Create;
+    Playback := TFFVoicePlayback.Create(Speaker, 48000);
+    Assert.IsTrue(Playback.Start(Err), Err);
+    C.VoiceSink := procedure(const APcm: TBytes)
+      begin
+        Playback.Write(APcm);
+      end;
+
+    Assert.IsTrue(C.Start(1000, Err), Err);
+    Assert.IsTrue(RecvText(B, Json, Err), Err);  { drain session.create }
+
+    Pcm := FFEncodePcm16([1000, 2000]);   { wire at 24 kHz }
+    Header.Kind := 3;   { voice_out }
+    Header.Ts := 123;
+    Header.Seq := 9;
+    Frame := FFFrame(Header.Kind, Header, Pcm);
+    Assert.IsTrue(B.SendBinary(Frame, Err), Err);
+
+    Assert.IsTrue(C.Pump(1000, EvType, Err), Err);
+
+    Assert.IsTrue(Speaker.WriteCount = 1, 'the speaker played it once');
+    FFDecodePcm16(Speaker.Written[0], 0, Dec);
+    Assert.IsTrue(Length(Dec) = 4, '24 kHz wire resampled to the 48 kHz device');
+    Assert.IsTrue((Dec[0] = 1000) and (Dec[1] = 1500) and (Dec[2] = 2000)
+      and (Dec[3] = 2000), 'resampled values');
+  finally
+    Playback.Free;   { releases the interface, and the speaker with it }
     C.Free;
   end;
 end;

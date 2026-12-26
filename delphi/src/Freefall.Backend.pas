@@ -99,6 +99,21 @@ type
     procedure Stop;
   end;
 
+  { Speaker playback for the voice downlink (stage 8c). The client routes every
+    voice_out payload (kind 3) to the playback orchestrator, which resamples it
+    to the device rate and writes the chunks here. The real render device
+    (WASAPI render / SAPI) is a later slice; fakes stand in for it here. }
+  IFFAudioOut = interface
+    ['{6D4F8A2B-9E31-4C57-B0A8-2F1D6C9E4B73}']
+    { Open the device at ARate Hz little-endian PCM16 mono; chunks written
+      afterwards play at that rate. False + AErr when the device cannot start. }
+    function Start(ARate: Integer; out AErr: string): Boolean;
+    { Play one chunk of little-endian PCM16 mono at the started rate. }
+    procedure Write(const APcm: TBytes);
+    { Stop playback and release the device; safe when not running. }
+    procedure Stop;
+  end;
+
   { Every OS seam a client needs, so the session is OS-neutral. }
   TFFBackends = record
     Capture: IFFCapture;

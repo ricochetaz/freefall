@@ -3,9 +3,9 @@
 { Stage 8b core: pure PCM16 mono resampling for the voice path. No Win32, no
   WinAPI - fully headless and unit-testable. The WASAPI capture (8b) feeds
   its captured frames here before handing them to SendAudio; the playback path
-  (8c) can reuse the same helper if a render device runs at a different rate.
-  Linear interpolation is the MVP; resampler-grade antialiasing (soxr and
-  friends) is deliberately out of scope. }
+  (8c) resamples each voice_out frame to the device rate with
+  FFResamplePcm16LeTo. Linear interpolation is the MVP; resampler-grade
+  antialiasing (soxr and friends) is deliberately out of scope. }
 
 interface
 
@@ -29,6 +29,11 @@ function FFResamplePcm16(const ASrc: array of Integer; ASrcRate: Integer;
   on a non-positive source rate; an empty buffer yields an empty buffer. }
 function FFResamplePcm16Le(const ASrc: TBytes; ASrcRate: Integer;
   out ADst: TBytes): Boolean;
+
+{ Like FFResamplePcm16Le but resamples to an arbitrary destination rate
+  instead of FFVoiceTargetRate. Playback uses it to fit the render device. }
+function FFResamplePcm16LeTo(const ASrc: TBytes; ASrcRate: Integer;
+  ADstRate: Integer; out ADst: TBytes): Boolean;
 
 implementation
 
@@ -82,8 +87,8 @@ begin
   Result := True;
 end;
 
-function FFResamplePcm16Le(const ASrc: TBytes; ASrcRate: Integer;
-  out ADst: TBytes): Boolean;
+function FFResamplePcm16LeTo(const ASrc: TBytes; ASrcRate: Integer;
+  ADstRate: Integer; out ADst: TBytes): Boolean;
 var
   InSamples: TArray<Integer>;
   OutSamples: TArray<Integer>;
@@ -92,10 +97,16 @@ begin
   InSamples := nil;
   OutSamples := nil;
   FFDecodePcm16(ASrc, 0, InSamples);
-  if not FFResamplePcm16(InSamples, ASrcRate, FFVoiceTargetRate, OutSamples) then
+  if not FFResamplePcm16(InSamples, ASrcRate, ADstRate, OutSamples) then
     Exit(False);
   ADst := FFEncodePcm16(OutSamples);
   Result := True;
+end;
+
+function FFResamplePcm16Le(const ASrc: TBytes; ASrcRate: Integer;
+  out ADst: TBytes): Boolean;
+begin
+  Result := FFResamplePcm16LeTo(ASrc, ASrcRate, FFVoiceTargetRate, ADst);
 end;
 
 end.
