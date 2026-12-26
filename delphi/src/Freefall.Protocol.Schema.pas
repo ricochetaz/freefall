@@ -429,6 +429,7 @@ begin
     StringField('brain', True),
     StringField('provider', False, True),
     StringField('decider', False, True),
+    StringField('stt', False, True),
     BoolField('routines'),
     BoolField('voice_local'),
     PatternField('owner_proof', FFPAT_HEX64)
